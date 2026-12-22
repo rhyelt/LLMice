@@ -1818,6 +1818,13 @@ static constexpr uint32_t ggml_vk_ssm_scan_prefill_shmem_size() {
     return 2 * T * (2 * d_state + rows + 1) * sizeof(float);
 }
 
+// Intel GPUs older than Xe (Gen9 / Gen11): no integer dot product, SIMD8
+static bool ggml_vk_intel_pre_xe(const vk_device & device) {
+    return device->vendor_id == VK_VENDOR_ID_INTEL &&
+           device->architecture != vk_device_architecture::INTEL_XE1 &&
+           device->architecture != vk_device_architecture::INTEL_XE2;
+}
+
 static bool ggml_vk_matmul_shmem_support(const vk_device& device, const std::vector<uint32_t>& warptile, bool mul_mat_id, ggml_type src0_type) {
 
     uint32_t lut_size = 0;
@@ -3508,6 +3515,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     } else if (device->vendor_id == VK_VENDOR_ID_INTEL) {
         rm_stdq = 2;
         rm_stdq_int = 2;
+        if (ggml_vk_intel_pre_xe(device)) {
+            // llmice: Gen9 iGPU (HD 620), decode of a 1B Q4_K_M model: 4 rows per workgroup with one-subgroup
+            // workgroups is 22% faster than 2 rows with the large workgroups chosen for other Intel parts
+            // Q8_0 decode gained about 8% from 4 rows as well
+            rm_kq = 4;
+            rm_stdq = 4;
+        }
     }
     const bool is_rdna3_or_4 = device->vendor_id == VK_VENDOR_ID_AMD && (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4);
     // RDNA3/4 and NVIDIA except pre-Turing: use 4 rows for MUL_MAT_ID MMVQ.
@@ -3518,7 +3532,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
         return is_rdna3_or_4 ? 4u : rows;
     };
-    uint32_t rm_iq = 2 * rm_kq;
+    uint32_t rm_iq = ggml_vk_intel_pre_xe(device) ? 4 : 2 * rm_kq;
 
     const bool use_subgroups = device->subgroup_arithmetic;
     // The Imagination proprietary compiler rejects the subgroup-only dequant mul_mat_vec
@@ -6655,7 +6669,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
 
     // heuristic to choose workgroup size
     uint32_t dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
-    if ((ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA && ctx->device->architecture != vk_device_architecture::NVIDIA_PRE_TURING) || ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
+    if ((ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA && ctx->device->architecture != vk_device_architecture::NVIDIA_PRE_TURING) || (ctx->device->vendor_id == VK_VENDOR_ID_INTEL && !ggml_vk_intel_pre_xe(ctx->device))) {
         // Prefer larger workgroups when M is small, to spread the work out more
         // and keep more SMs busy.
         // q6_k seems to prefer small workgroup size even for "medium" values of M.
@@ -6744,7 +6758,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
 
     // heuristic to choose workgroup size
     uint32_t dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
-    if ((ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA && ctx->device->architecture != vk_device_architecture::NVIDIA_PRE_TURING) || ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
+    if ((ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA && ctx->device->architecture != vk_device_architecture::NVIDIA_PRE_TURING) || (ctx->device->vendor_id == VK_VENDOR_ID_INTEL && !ggml_vk_intel_pre_xe(ctx->device))) {
         // Prefer larger workgroups when M is small, to spread the work out more
         // and keep more SMs busy.
         // q6_k seems to prefer small workgroup size even for "medium" values of M.
