@@ -661,6 +661,11 @@ extern "C" {
     // Returns the total size of all the tensors in the model in bytes
     LLAMA_API uint64_t llama_model_size(const struct llama_model * model);
 
+    // llmice: page the memory-mapped weights out of RAM (clean pages are dropped, nothing is written) and read them
+    // back sequentially. Returns the number of bytes advised. The model stays usable; pages refault on access.
+    LLAMA_API size_t llama_model_drop_pages(const struct llama_model * model);
+    LLAMA_API void   llama_model_wake_pages(const struct llama_model * model);
+
     // Get the default chat template. Returns nullptr if not available
     // If name is NULL, returns the default chat template
     LLAMA_API const char * llama_model_chat_template(const struct llama_model * model, const char * name);

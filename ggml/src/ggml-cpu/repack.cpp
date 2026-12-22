@@ -5018,7 +5018,8 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
             #endif
         }
     } else if (cur->type == GGML_TYPE_Q4_K) {
-        if (ggml_cpu_has_avx2()) {
+        // AVX2-only CPUs: the 8x8 gemm is spill-bound and slower than the plain vec_dot path for large batches
+        if (ggml_cpu_has_avx2() && (ggml_cpu_has_avx_vnni() || ggml_cpu_has_avx512() || getenv("LLMICE_Q4K_REPACK") != nullptr)) {
             if (cur->ne[1] % 8 == 0) {
                 return &q4_K_8x8_q8_K;
             }

@@ -59,6 +59,10 @@ struct llama_mmap {
 
     void unmap_fragment(size_t first, size_t last);
 
+    // llmice: page the mapped weights out of RAM (returns bytes advised), and read them back sequentially
+    size_t drop();
+    void   wake();
+
     static const bool SUPPORTED;
 
 private:

@@ -5178,7 +5178,21 @@ bool server_context::load_model(common_params & params) {
 
 void server_context::start_loop() {
     auto & params = impl->params_base;
-    impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000);
+    if (params.idle_drop_seconds > 0) {
+        auto * impl_ptr = impl.get();
+        impl->queue_tasks.on_idle_drop([impl_ptr](bool drop) {
+            if (!impl_ptr->model_tgt) {
+                return;
+            }
+            if (drop) {
+                const size_t n = llama_model_drop_pages(impl_ptr->model_tgt);
+                SRV_INF("paged out %.1f MiB of weights\n", n / 1024.0 / 1024.0);
+            } else {
+                llama_model_wake_pages(impl_ptr->model_tgt);
+            }
+        });
+    }
+    impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000, params.idle_drop_seconds > 0 ? params.idle_drop_seconds * 1000 : -1);
 }
 
 void server_context::terminate() {
@@ -5745,6 +5759,17 @@ void server_routes::init_routes() {
         bool ctx_server; // do NOT delete this line
         GGML_UNUSED(ctx_server);
 
+        res->ok({{"status", "ok"}});
+        return res;
+    };
+
+    this->post_wake = [this](const server_http_req &) {
+        // llmice: hint that a request is coming; begins the sequential read-back of paged-out weights.
+        // create_response(true) bypasses sleep, so a hint never wakes a sleeping (fully unloaded) server.
+        auto res = create_response(true);
+        if (ctx_server.model_tgt) {
+            llama_model_wake_pages(ctx_server.model_tgt);
+        }
         res->ok({{"status", "ok"}});
         return res;
     };

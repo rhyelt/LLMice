@@ -306,7 +306,9 @@ static void tiled_run_microtile_avx2(const tiled_tile_src0 & src0, const tiled_t
                         const __m256i bsums_v = _mm256_add_epi32(
                             _mm256_load_si256((const __m256i *) &src1.bsums[(bs_off + s * 2) * bs_stride + j0 + g]),
                             _mm256_load_si256((const __m256i *) &src1.bsums[(bs_off + s * 2 + 1) * bs_stride + j0 + g]));
-                        s2 = _mm256_add_epi32(s2, _mm256_mullo_epi32(bsums_v, _mm256_set1_epi32(mins_row[s])));
+                        // bsums_v (|x| <= 4096) and mins (0..63) fit int16 and the min's high half is 0,
+                        // so madd_epi16 equals the 32-bit product exactly (mullo_epi32 is 2 uops on Intel)
+                        s2 = _mm256_add_epi32(s2, _mm256_madd_epi16(bsums_v, _mm256_set1_epi32(mins_row[s])));
                     }
                 }
             } else { // SUBBLK == 16
@@ -345,9 +347,10 @@ static void tiled_run_microtile_avx2(const tiled_tile_src0 & src0, const tiled_t
                     if constexpr (HAS_MIN) {
                         const __m256i bsums0_v = _mm256_load_si256((const __m256i *) &src1.bsums[(bs_off + sp) * bs_stride + j0 + g]);
                         const __m256i bsums1_v = _mm256_load_si256((const __m256i *) &src1.bsums[(bs_off + sp + 1) * bs_stride + j0 + g]);
+                        // |bsums| <= 2048 and mins fit int16 (high half 0): madd_epi16 == exact 32-bit product
                         s2 = _mm256_add_epi32(s2, _mm256_add_epi32(
-                            _mm256_mullo_epi32(bsums0_v, _mm256_set1_epi32(mins_row[sp])),
-                            _mm256_mullo_epi32(bsums1_v, _mm256_set1_epi32(mins_row[sp + 1]))));
+                            _mm256_madd_epi16(bsums0_v, _mm256_set1_epi32(mins_row[sp])),
+                            _mm256_madd_epi16(bsums1_v, _mm256_set1_epi32(mins_row[sp + 1]))));
                     }
                 }
             }

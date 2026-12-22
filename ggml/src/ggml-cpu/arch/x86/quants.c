@@ -2185,27 +2185,32 @@ void ggml_vec_dot_q4_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
 #if defined __AVX2__
 
+    UNUSED(utmp); UNUSED(kmask1); UNUSED(kmask2); UNUSED(kmask3); // the AVX2 path unpacks scales with vector ops
+
     const __m256i m4 = _mm256_set1_epi8(0xF);
 
     __m256 acc = _mm256_setzero_ps();
     __m128 acc_m = _mm_setzero_ps();
 
+   const __m128i k1v = _mm_set1_epi32(0x3f3f3f3f), k2v = _mm_set1_epi32(0x0f0f0f0f), k3v = _mm_set1_epi32(0x03030303);
    for (int i = 0; i < nb; ++i) {
 
         const float d = y[i].d * GGML_CPU_FP16_TO_FP32(x[i].d);
         const float dmin = -y[i].d * GGML_CPU_FP16_TO_FP32(x[i].dmin);
 
-        memcpy(utmp, x[i].scales, 12);
-        utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);
-        const uint32_t uaux = utmp[1] & kmask1;
-        utmp[1] = (utmp[2] & kmask2) | (((utmp[0] >> 6) & kmask3) << 4);
-        utmp[2] = uaux;
-        utmp[0] &= kmask1;
-
+        // llmice: vector scale/min unpack (same result as the scalar kmask code, no store-to-load round trip).
+        // Reads 16 bytes from scales[12]; the last 4 are qs[0..3] of the same block, so it stays in bounds.
+        const __m128i raw  = _mm_loadu_si128((const __m128i *) x[i].scales);
+        const __m128i lo6  = _mm_and_si128(raw, k1v);                                           // [u0&k1, u1&k1, .., ..]
+        const __m128i hi2  = _mm_slli_epi32(_mm_and_si128(_mm_srli_epi32(raw, 6), k3v), 4);     // [(u0>>6&k3)<<4, (u1>>6&k3)<<4, ..]
+        const __m128i nlo  = _mm_shuffle_epi32(_mm_and_si128(raw, k2v), 0xAA);                  // u2&k2 in all lanes
+        const __m128i nhi  = _mm_shuffle_epi32(_mm_and_si128(_mm_srli_epi32(raw, 4), k2v), 0xAA); // (u2>>4)&k2 in all lanes
+        const __m128i t    = _mm_or_si128(_mm_unpacklo_epi32(nlo, nhi), hi2);                   // [o1, o3, .., ..]
+        const __m128i sm   = _mm_unpacklo_epi32(lo6, t);                                        // [o0, o1, o2, o3]
         const uint8_t * GGML_RESTRICT q4 = x[i].qs;
         const int8_t  * GGML_RESTRICT q8 = y[i].qs;
 
-        const __m256i mins_and_scales = _mm256_cvtepu8_epi16(_mm_set_epi32(utmp[3], utmp[2], utmp[1], utmp[0]));
+        const __m256i mins_and_scales = _mm256_cvtepu8_epi16(sm);
 
         const __m256i q8sums = _mm256_loadu_si256((const __m256i*)y[i].bsums);
         const __m128i q8s = _mm_hadd_epi16(_mm256_extracti128_si256(q8sums, 0), _mm256_extracti128_si256(q8sums, 1));

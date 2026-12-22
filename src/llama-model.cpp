@@ -2648,6 +2648,20 @@ std::vector<llama_model::mapping> llama_model::get_mappings() const {
     return res;
 }
 
+size_t llama_model::drop_pages() const {
+    size_t n = 0;
+    for (const auto & m : pimpl->mappings) {
+        n += m->drop();
+    }
+    return n;
+}
+
+void llama_model::wake_pages() const {
+    for (const auto & m : pimpl->mappings) {
+        m->wake();
+    }
+}
+
 bool llama_model::no_alloc() const {
     return params.no_alloc;
 }
@@ -4200,6 +4214,14 @@ int32_t llama_model_desc(const llama_model * model, char * buf, size_t buf_size)
 
 llama_ftype llama_model_ftype(const llama_model * model) {
     return model->ftype();
+}
+
+size_t llama_model_drop_pages(const llama_model * model) {
+    return model->drop_pages();
+}
+
+void llama_model_wake_pages(const llama_model * model) {
+    model->wake_pages();
 }
 
 uint64_t llama_model_size(const llama_model * model) {

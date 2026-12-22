@@ -4345,6 +4345,134 @@ class tinyBLAS_PPC {
  * @param Ctype is GGML data type of `C`
  * @return true if this function was able to service the matmul request
  */
+
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+// Register-tiled Q4_K x Q8_K gemm. Each unpacked weight vector is reused across RN activation columns.
+template <int RM, int RN>
+static inline void llmice_q4k_tile(int64_t k, const block_q4_K * A, int64_t lda, const block_q8_K * B, int64_t ldb,
+                                   float * C, int64_t ldc, int64_t i0, int64_t j0) {
+    static const uint32_t kmask1 = 0x3f3f3f3f;
+    static const uint32_t kmask2 = 0x0f0f0f0f;
+    static const uint32_t kmask3 = 0x03030303;
+    const __m256i m4 = _mm256_set1_epi8(0xF);
+
+    __m256 facc[RM][RN];
+    for (int r = 0; r < RM; r++) for (int c = 0; c < RN; c++) facc[r][c] = _mm256_setzero_ps();
+
+    for (int64_t b = 0; b < k; b++) {
+        const block_q4_K * x[RM];
+        const block_q8_K * y[RN];
+        alignas(16) int16_t sc[RM][8];
+        __m256i mins[RM];
+        float dx[RM], dmx[RM];
+        for (int r = 0; r < RM; r++) {
+            x[r] = A + (i0 + r) * lda + b;
+            uint32_t utmp[4];
+            memcpy(utmp, x[r]->scales, 12);
+            utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);
+            const uint32_t uaux = utmp[1] & kmask1;
+            utmp[1] = (utmp[2] & kmask2) | (((utmp[0] >> 6) & kmask3) << 4);
+            utmp[2] = uaux;
+            utmp[0] &= kmask1;
+            const __m128i ms = _mm_set_epi32(utmp[3], utmp[2], utmp[1], utmp[0]);
+            _mm_store_si128((__m128i *) sc[r], _mm_cvtepu8_epi16(ms));
+            const __m128i m8 = _mm_unpackhi_epi64(ms, ms);
+            mins[r] = _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(m8, m8));
+            dx[r]  = GGML_CPU_FP16_TO_FP32(x[r]->d);
+            dmx[r] = GGML_CPU_FP16_TO_FP32(x[r]->dmin);
+        }
+        for (int c = 0; c < RN; c++) y[c] = B + (j0 + c) * ldb + b;
+
+        __m256i iacc[RM][RN];
+        for (int r = 0; r < RM; r++) for (int c = 0; c < RN; c++) iacc[r][c] = _mm256_setzero_si256();
+
+        for (int g = 0; g < QK_K / 64; g++) {
+            __m256i lo[RM], hi[RM];
+            for (int r = 0; r < RM; r++) {
+                const __m256i bits = _mm256_loadu_si256((const __m256i *) (x[r]->qs + 32 * g));
+                lo[r] = _mm256_and_si256(bits, m4);
+                hi[r] = _mm256_and_si256(_mm256_srli_epi16(bits, 4), m4);
+            }
+            for (int c = 0; c < RN; c++) {
+                const __m256i alo = _mm256_loadu_si256((const __m256i *) (y[c]->qs + 64 * g));
+                const __m256i ahi = _mm256_loadu_si256((const __m256i *) (y[c]->qs + 64 * g + 32));
+                for (int r = 0; r < RM; r++) {
+                    const __m256i pl = _mm256_madd_epi16(_mm256_set1_epi16(sc[r][2 * g]),     _mm256_maddubs_epi16(lo[r], alo));
+                    const __m256i ph = _mm256_madd_epi16(_mm256_set1_epi16(sc[r][2 * g + 1]), _mm256_maddubs_epi16(hi[r], ahi));
+                    iacc[r][c] = _mm256_add_epi32(iacc[r][c], _mm256_add_epi32(pl, ph));
+                }
+            }
+        }
+
+        for (int c = 0; c < RN; c++) {
+            const __m256i bs = _mm256_loadu_si256((const __m256i *) y[c]->bsums);
+            for (int r = 0; r < RM; r++) {
+                const __m256 vd  = _mm256_set1_ps(dx[r]  * y[c]->d);
+                const __m256 vdm = _mm256_set1_ps(dmx[r] * y[c]->d);
+                facc[r][c] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc[r][c]), vd, facc[r][c]);
+                facc[r][c] = _mm256_fnmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(bs, mins[r])), vdm, facc[r][c]);
+            }
+        }
+    }
+
+    for (int c = 0; c < RN; c++)
+        for (int r = 0; r < RM; r++)
+            C[ldc * (j0 + c) + (i0 + r)] = hsum(facc[r][c]);
+}
+
+class tinyBLAS_Q4K_AVX2 {
+  public:
+    tinyBLAS_Q4K_AVX2(int64_t k, const block_q4_K * A, int64_t lda, const block_q8_K * B, int64_t ldb,
+                      float * C, int64_t ldc, int ith, int nth)
+        : k(k), A(A), lda(lda), B(B), ldb(ldb), C(C), ldc(ldc), ith(ith), nth(nth) {}
+
+    void matmul(int64_t m, int64_t n) {
+        const int64_t mt = (m + TM - 1) / TM;
+        const int64_t t0 = mt * ith / nth;
+        const int64_t t1 = mt * (ith + 1) / nth;
+        int64_t nc = (96 * 1024) / (k * (int64_t) sizeof(block_q8_K));
+        nc = std::max<int64_t>(TN, nc / TN * TN);
+        for (int64_t n0 = 0; n0 < n; n0 += nc) {
+            const int64_t n1 = std::min(n, n0 + nc);
+            for (int64_t t = t0; t < t1; t++) {
+                const int64_t i0 = t * TM;
+                const int64_t rm = std::min<int64_t>(TM, m - i0);
+                for (int64_t j0 = n0; j0 < n1;) {
+                    const int64_t rn = std::min<int64_t>(TN, n1 - j0);
+                    dispatch(rm, rn, i0, j0);
+                    j0 += rn;
+                }
+            }
+        }
+    }
+
+  private:
+    static constexpr int TM = 2;
+    static constexpr int TN = 3;
+
+    template <int RM> void dispatch_n(int64_t rn, int64_t i0, int64_t j0) {
+        switch (rn) {
+            case 3: llmice_q4k_tile<RM, 3>(k, A, lda, B, ldb, C, ldc, i0, j0); break;
+            case 2: llmice_q4k_tile<RM, 2>(k, A, lda, B, ldb, C, ldc, i0, j0); break;
+            default: llmice_q4k_tile<RM, 1>(k, A, lda, B, ldb, C, ldc, i0, j0); break;
+        }
+    }
+    void dispatch(int64_t rm, int64_t rn, int64_t i0, int64_t j0) {
+        if (rm == 2) dispatch_n<2>(rn, i0, j0); else dispatch_n<1>(rn, i0, j0);
+    }
+
+    const int64_t k;
+    const block_q4_K * const A;
+    const int64_t lda;
+    const block_q8_K * const B;
+    const int64_t ldb;
+    float * const C;
+    const int64_t ldc;
+    const int ith;
+    const int nth;
+};
+#endif
+
 bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64_t n, int64_t k,
                      const void *A, int64_t lda, const void *B, int64_t ldb, void *C,
                      int64_t ldc, int Atype, int Btype, int Ctype) {
@@ -4804,7 +4932,15 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
         if (Btype != GGML_TYPE_Q8_K) {
             return false;
         }
-#if defined(__VXE__) || defined(__VXE2__)
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+        tinyBLAS_Q4K_AVX2 tb{
+            k, (const block_q4_K *)A, lda,
+            (const block_q8_K *)B, ldb,
+            (float *)C, ldc,
+            params->ith, params->nth};
+        tb.matmul(m, n);
+        return true;
+#elif defined(__VXE__) || defined(__VXE2__)
         tinyBLAS_QK_VXE<block_q4_K> tb{
             k, (const block_q4_K *)A, lda,
             (const block_q8_K *)B, ldb,

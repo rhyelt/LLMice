@@ -1,103 +1,61 @@
-# llama.cpp
+# llmice.cpp
 
-![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
+Performance-focused fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) by the ggml authors.
 
-<div align="center">
+llmice.cpp is **not** the original project and is not affiliated with or endorsed by ggml-org. It tracks upstream and adds optimizations, starting with CPU kernels (AVX2/FMA) for low-end hardware.
 
-<b>LLM inference in C/C++</b>
+- Upstream: https://github.com/ggml-org/llama.cpp
+- Upstream README: [README.llama.cpp.md](README.llama.cpp.md)
+- License: MIT, unchanged from upstream. See [LICENSE](LICENSE). Copyright (c) 2023-2026 The ggml authors.
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Release](https://img.shields.io/github/v/release/ggml-org/llama.cpp?color=brightgreen)](https://github.com/ggml-org/llama.cpp/releases?q=tag:v1)
-[![Nightly](https://img.shields.io/github/v/release/ggml-org/llama.cpp?label=nightly&filter=b*&color=orange)](https://github.com/ggml-org/llama.cpp/releases?q=b)
-[![Server](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/server.yml?label=Server)](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml)
-[![Docker](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/docker.yml?label=Docker)](https://github.com/ggml-org/llama.cpp/actions/workflows/docker.yml)
-[![Winget](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/winget.yml?label=Winget)](https://github.com/ggml-org/llama.cpp/actions/workflows/winget.yml)
+Internal names (`llama_*` API, `llama-cli`, `GGML_*` options; the server binary is `llmice-server`) are kept from upstream so upstream merges stay easy.
 
-[v1.0.0](https://huggingface.co/blog/ggml-org/llama-cpp-v1) / [ggml](https://github.com/ggml-org/ggml) / [ops](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md) / [maintainer PRs](https://github.com/ggml-org/llama.cpp/pulls?q=is%3Apr%20is%3Aopen%20draft%3AFalse%20(author%3Asanmai%20OR%20author%3Argerganov%20OR%20author%3AKitaitiMakoto%20OR%20author%3Adanbev%20OR%20author%3Aaldehir%20OR%20author%3Amax-krasnyansky%20OR%20author%3ACISC%20OR%20author%3Aggerganov%20OR%20author%3Aam17an%20OR%20author%3Ajhen0409%20OR%20author%3Abartowski1182%20OR%20author%3Anikwen%20OR%20author%3Ahipudding%20OR%20author%3Aravi9%20OR%20author%3AServeurpersoCom%20OR%20author%3Athelittlefireman%20OR%20author%3Apwilkin%20OR%20author%3Areeselevine%20OR%20author%3Angxson%20OR%20author%3Ajeffbolznv%20OR%20author%3Amarty1885%20OR%20author%3A0cc4m%20OR%20author%3ATitaniumtown%20OR%20author%3Aangt%20OR%20author%3AIMbackK%20OR%20author%3Aarthw%20OR%20author%3AJohannesGaessler%20OR%20author%3AORippler%20OR%20author%3Aruixiang63%20OR%20author%3Axctan%20OR%20author%3AmasterFoad%20OR%20author%3Aallozaur%20OR%20author%3AAndreas-Krebbel%20OR%20author%3Ayomaytk%20OR%20author%3Aaendk%20OR%20author%3Awine99%20OR%20author%3Agaugarg-nv%20OR%20author%3Ataronaeo%20OR%20author%3Aforforever73%20OR%20author%3Achaxu01%20OR%20author%3Alhez%20OR%20author%3AAlekseiNikiforovIBM%20OR%20author%3Anetrunnereve%20OR%20author%3Afairydreaming%20OR%20author%3Aynankani)%20sort%3Aupdated-desc) / [dev stats](https://github.com/ggml-org/llama.cpp-dev) / [lib llama API](https://github.com/ggml-org/llama.cpp/issues/9289) / [llama-server REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
-
-</div>
-
-## Description
-
-The main goal of `llama.cpp` is to enable LLM (and MLLM) inference with minimal setup and state-of-the-art performance on a wide range of hardware - locally and in the cloud.
-
-The `llama.cpp` project is built on top of the [ggml](https://github.com/ggml-org/ggml) library.
-
-## Quick start
-
-A few options to get `llama.cpp` installed on your machine:
-
-```bash
-# curl
-curl -LsSf https://llama.app/install.sh | sh
-
-# powershell
-irm https://llama.app/install.ps1 | iex
-```
-
-- Visit https://llama.app and follow the instructions
-- Run with Docker - see our [Docker documentation](docs/docker.md)
-- Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
-- Build from source by cloning this repository - check out [our build guide](docs/build.md)
-
-Once installed:
+## Build
 
 ```sh
-# Download and run a model directly from Hugging Face
-llama cli -hf ggml-org/Qwen3.5-0.8B-GGUF
-
-# Launch OpenAI-compatible API server
-llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
+cmake -B build -DGGML_NATIVE=ON
+cmake --build build -j
 ```
 
-<table align="center">
-    <tr>
-        <td align="center" width=50%>
-            <img width="1310" height="888" alt="VLM session with `llama cli`" src="https://github.com/user-attachments/assets/88726b48-1713-48aa-a525-95a02e78afc4" />
-            <i>VLM session with <b>llama cli</b></i>
-        </td>
-        <td align="center">
-            <img width="1392" height="958" alt="Llama Chat, the built-in chat app, against `llama serve` running Qwen 3.6" src="https://github.com/user-attachments/assets/b402f972-2e32-4def-8771-8d849f08cf2e" />
-            <i>Llama Chat, the built-in chat app, against <b>llama serve</b></i>
-        </td>
-    </tr>
-<table>
+## Sync with upstream
 
-## Documentation
+```sh
+git fetch upstream && git merge upstream/master
+```
 
-#### Tools
+## Changes from upstream
 
-- [cli](tools/cli/README.md)
-- [completion](tools/completion/README.md)
-- [server](tools/server/README.md)
-- [Text-to-speech (TTS) models](docs/multimodal/tts.md)
-- [GBNF grammars](grammars/README.md)
+Tuned on an i5-7300U (2 cores, AVX2, no VNNI/AVX-512). All numbers are from `bench/` style A/B runs on qwen3.5:4b Q4_K_M.
 
-#### Development
+- **No Q4_K repack on AVX2-only CPUs** (`ggml/src/ggml-cpu/repack.cpp`): the 8x8 repack gemm is spill-bound there. Prompt processing is 9-15% faster, decode about 4% slower. Set `LLMICE_Q4K_REPACK=1` to restore the upstream behavior.
+- **Q4_K x Q8_K register-tiled kernel** (`ggml/src/ggml-cpu/llamafile/sgemm.cpp`, `tinyBLAS_Q4K_AVX2`): used for short and ragged batches (N=2..15, and N<40 that is not a multiple of 16). Q4_K N=8 goes from 62 to 111 GFLOPS, N=33 from 103 to 123.
+- **Tiled matmul gating** (`ggml/src/ggml-cpu/tiled/tiled.cpp`): without VNNI the tiled path needs N>=16. It was slower than plain vec_dot at N=8..15.
+- **Tiled AVX2 min-term** (`ggml/src/ggml-cpu/tiled/tiled-kernel.cpp`): the per-subblock `mins * bsums` product uses `madd_epi16` instead of `mullo_epi32` (2 uops on Intel). Exact, since both operands fit in int16; output is bit-identical. Q4_K at N=64 is 5-8% faster, N=256 1-4%.
+- **Q4_K decode scale unpack** (`ggml/src/ggml-cpu/arch/x86/quants.c`): the AVX2 `ggml_vec_dot_q4_K_q8_K` unpacks scales and mins with vector ops instead of scalar masks plus a store/load round trip. Bit-identical output, about 1-3% faster on the DRAM-bound decode matmul.
+- **`LLMICE_PROFILE=1`** (`ggml/src/ggml-cpu/ggml-cpu.c`): prints, at exit, per-op compute time and barrier wait from thread 0, plus GB/s per matmul weight type and shape. Off by default. Gemma 4 E4B decode: MUL_MAT 90%, all other ops about 4%, barrier wait about 4%.
+- **Expert prefetch** (`LLMICE_MOE_PREFETCH`, default on): `mul_mat_id` asks the kernel to read every router-selected expert slice at once. Untested on a real MoE so far.
+- **allmice chat screen**: `allmice run MODEL` prints `Loading...` (model, parameter count, quantization, size on disk), `Loaded!` (real load time, resident RAM, thread counts, context size), then `>>` prompts. `/stats` shows session speed and memory. `/exit` offloads the engine and prints the session summary (replies, tokens at tokens/s, memory freed) before `Goodbye!`.
+- **Idle drop** (`--idle-drop-seconds N`, allmice `ALLMICE_IDLE_DROP=N`, default off): after N idle seconds the server pages the model weights out of RAM with `MADV_PAGEOUT` (clean pages are dropped, nothing is written) and clears the leftover page cache. The process, context and KV cache stay. When the next request arrives the weights are read back in one sequential pass. Gemma 4 E4B: 3.3 GB resident to 0.3 GB after 10 s, page cache 3.2 GB to 0, same output after waking, about 7-8 s extra on the first request after waking if nothing warns the server (SATA SSD floor, about 400 MB/s). **Wake hint:** `POST /wake` on the engine, `POST /api/wake {"model": ...}` on allmice, and the allmice chat screen sends it on your first keystroke, so the read-back (a background thread, 2 MiB `posix_fadvise` steps, because the kernel caps one call to a small window) overlaps with typing. With 10 s of typing the answer came back 1.2 s after Enter, with RAM at 0.3 GB while idle. Differs from upstream `--sleep-idle-seconds`, which frees the whole model and context and reloads from scratch.
+- **Expert idle eviction** (`LLMICE_EXPERT_IDLE_S=N`, allmice `ALLMICE_EXPERT_IDLE=N`, default off): in `mul_mat_id`, an expert the router has not picked for N seconds is paged out of RAM and refaults on its next selection. Checked only for correctness (all 1514 `MUL_MAT_ID` backend tests pass with eviction forced on every 10 ms); not yet measured on a real MoE model.
+- **Thread defaults from CPU topology** (allmice): decode uses physical cores + half (2c/4t: 3 threads), prompt processing uses all logical CPUs. About 20% less CPU time at the same decode speed. Override with `ALLMICE_THREADS` / `ALLMICE_THREADS_BATCH`.
+- **Lazy tensor reads on by default in allmice** (`ALLMICE_LAZY`): lookup-only tables (for example Gemma 4 per-layer embeddings, 2.3 GB of 5.5 GB) are read per row instead of paged in whole. Same speed, 2.3 GB less RAM. Applies to any model that tags such tensors.
+- **`scripts/llmice-server.sh`**: server launcher with `--spec-type ngram-mod` (about +50% decode on copy-heavy output such as code edits).
+- Optional: requantize the tied token embedding / output matrix from Q6_K to Q4_K (saves 164 MB per token, about +4% decode, perplexity +0.8%). Use `llama-quantize --allow-requantize --tensor-type-file FILE` with every tensor pinned to its original type except `token_embd.weight`.
 
-- [How to build](docs/build.md)
-- [Running on Docker](docs/docker.md)
-- [Build on Android](docs/android.md)
-- [Multi-GPU usage](docs/multi-gpu.md)
-- [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
-- [GGML tips & tricks](https://github.com/ggml-org/llama.cpp/wiki/GGML-Tips-&-Tricks)
-- [XCFramework](docs/xcframework.md)
-- [Completions](docs/completions.md)
-- [Models](docs/models.md)
-- [Release process](docs/release.md)
+## allmice: Ollama-compatible CLI and daemon
 
-## Contributing
+`allmice/allmice` is a single-file Python 3 program (stdlib only) that replaces `ollama`, with the llmice engine underneath.
 
-- Contributors can open PRs
-- Collaborators will be invited based on contributions
-- Maintainers can push to branches in the `llama.cpp` repo and merge PRs into the `master` branch
-- Any help with managing issues, PRs and projects is very appreciated!
-- Read the [CONTRIBUTING.md](CONTRIBUTING.md) for more information
+```sh
+cmake -B build -DGGML_NATIVE=ON -DCMAKE_BUILD_TYPE=Release && cmake --build build -j --target llama-server
+ln -s "$PWD/allmice/allmice" ~/.local/bin/allmice      # optional
+allmice serve                                          # same default port as Ollama: 127.0.0.1:11434
+allmice run qwen3.5:4b "hello"                         # also: pull list ps stop show rm cp create (Modelfile)
+```
 
-## Acknowledgements
-
-- [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server, used by `llama-server` - MIT license
-- [nothings/stb](https://github.com/nothings/stb) - Single-header image format decoder, used by multimodal subsystem - Public domain
-- [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
-- [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
-- [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+- Same commands, same HTTP API (`/api/generate`, `/api/chat`, `/api/embed`, `/api/embeddings`, `/api/tags`, `/api/ps`, `/api/show`, `/api/pull`, `/api/create`, `/api/copy`, `/api/delete`, `/api/version`) and the OpenAI-style `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models`. Streaming, `keep_alive`, `think`, `tools`, `format` (JSON and schema), `images` and `options` work as in Ollama.
+- Same model store as Ollama (`~/.ollama/models`, or `ALLMICE_MODELS`), so existing models are reused with no re-download. `pull` talks to `registry.ollama.ai` and verifies sha256.
+- Engine: one `llmice-server` per loaded model, started on demand and unloaded after `keep_alive` (default 5m). It uses the fork's CPU kernels, `ngram-mod` speculative decoding and prompt-prefix caching.
+- Measured on qwen3.5:4b, same machine, unique prompts: prompt processing 12.7-16.3 t/s vs 6.0-7.4 t/s for Ollama (which ran on the iGPU), decode 4.9-6.5 t/s vs 2.6-2.8 t/s.
+- Differences: `push` is not supported. Go-template `TEMPLATE` lines in a Modelfile are stored but not used, because the model's own GGUF chat template is applied. To run next to a running Ollama, set `ALLMICE_HOST=127.0.0.1:11435`.
+- Environment: `ALLMICE_HOST`, `ALLMICE_MODELS`, `ALLMICE_ENGINE`, `ALLMICE_KEEP_ALIVE`, `ALLMICE_CTX` (default 4096), `ALLMICE_THREADS`, `ALLMICE_MAX_LOADED`, `ALLMICE_SPEC`. The `OLLAMA_*` equivalents are also read.

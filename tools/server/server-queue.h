@@ -97,7 +97,7 @@ public:
      * - Call callback_sleeping_state(false)
      * - Exit sleeping state
      */
-    void start_loop(int64_t idle_sleep_ms = -1);
+    void start_loop(int64_t idle_sleep_ms = -1, int64_t idle_drop_ms = -1);
 
     // while waiting for work() to finish, run process_new_tasks on the worker thread
     // returns once work() is done (may throw exceptions)
@@ -141,7 +141,15 @@ public:
         callback_sleeping_state.push_back(std::move(callback));
     }
 
+    // llmice: called with true after idle_drop_ms without work (page the weights out) and with false right before
+    // the next task is processed (read them back). Called by the queue thread, without holding the queue mutex.
+    void on_idle_drop(std::function<void(bool)> callback) {
+        callback_idle_drop = std::move(callback);
+    }
+
 private:
+    std::function<void(bool)> callback_idle_drop;
+
     void cleanup_pending_task(int id_target);
 
     // process all pending tasks in the queue

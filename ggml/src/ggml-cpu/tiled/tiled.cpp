@@ -1199,9 +1199,23 @@ static bool ggml_tiled_matmul_type_dispatch(const struct ggml_compute_params * p
     }
 }
 
-static bool ggml_tiled_min_batch(int64_t rows) {
-    //  Profitable at rows >= 8, take even when unprofitable if we're forced
-    return rows >= 8 || ggml_tiled_matmul_forced();
+static bool ggml_tiled_min_batch(int64_t rows, enum ggml_type src0_type = GGML_TYPE_COUNT) {
+    if (ggml_tiled_matmul_forced()) {
+        return true;
+    }
+#if defined(__AVX512VNNI__) || defined(__AVXVNNI__)
+    return rows >= 8;
+#else
+    // Without VNNI the 16-wide microtile loses to vec_dot below 16 rows and wastes work on ragged batches
+    if (rows < 16) {
+        return false;
+    }
+    // Q4_K has a register-tiled kernel in llamafile sgemm that wins on short, ragged batches
+    if (src0_type == GGML_TYPE_Q4_K && rows < 40 && rows % 16 != 0) {
+        return false;
+    }
+    return true;
+#endif
 }
 
 // tiled K-quant matmul; returns true if the op was computed here,
@@ -1216,7 +1230,7 @@ bool ggml_compute_forward_mul_mat_tiled(
     if (!ggml_tiled_supported(dst->src[0], dst->src[1])) {
         return false;
     }
-    if (!ggml_tiled_min_batch(dst->src[1]->ne[1])) {
+    if (!ggml_tiled_min_batch(dst->src[1]->ne[1], dst->src[0]->type)) {
         return false;
     }
     return ggml_tiled_matmul_type_dispatch(params, dst);

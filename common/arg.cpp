@@ -3900,6 +3900,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--idle-drop-seconds"}, "SECONDS",
+        string_format("llmice: after this many idle seconds, page the model weights out of RAM; the process, context and "
+                      "KV cache stay, and the weights are read back sequentially on the next request (default: %d; -1 = disabled)",
+                      params.idle_drop_seconds),
+        [](common_params & params, int value) {
+            if (value == 0 || value < -1) {
+                throw std::invalid_argument("invalid value: cannot be 0 or less than -1");
+            }
+            params.idle_drop_seconds = value;
+        }
+    ).set_env("LLAMA_ARG_IDLE_DROP_SECONDS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--simple-io"},
         "use basic IO for better compatibility in subprocesses and limited consoles",
         [](common_params & params) {

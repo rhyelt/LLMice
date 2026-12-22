@@ -1002,6 +1002,10 @@ struct llama_model {
     };
     std::vector<mapping> get_mappings() const;
 
+    // llmice: page the mmap-backed weights out of RAM / read them back sequentially (see llama_mmap::drop)
+    size_t drop_pages() const;
+    void   wake_pages() const;
+
     // for quantize-stats only
     std::vector<std::pair<std::string, struct ggml_tensor *>> tensors_by_name;
 

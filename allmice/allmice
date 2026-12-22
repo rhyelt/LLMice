@@ -1,0 +1,2039 @@
+#!/usr/bin/env python3
+"""allmice - Ollama-compatible CLI and daemon on top of llmice.cpp (llmice-server).
+
+Same commands and HTTP API as Ollama, same model store layout, faster engine.
+Environment: ALLMICE_HOST (default 127.0.0.1:11434, OLLAMA_HOST also read), ALLMICE_MODELS (default OLLAMA_MODELS or ~/.ollama/models),
+ALLMICE_ENGINE (path to llmice-server), ALLMICE_KEEP_ALIVE (default 5m), ALLMICE_CTX (default 4096), ALLMICE_THREADS (decode threads), ALLMICE_THREADS_BATCH (prompt threads),
+ALLMICE_MAX_LOADED (default 1), ALLMICE_SPEC (speculative type, default ngram-mod, "none" to disable). ALLMICE_LAZY (on/auto/off, default on). ALLMICE_IDLE_DROP (seconds of idleness before the weights leave RAM, default 0 = off). ALLMICE_EXPERT_IDLE (MoE: seconds before an unused expert leaves RAM, default 0 = off).
+"""
+import atexit, base64, ctypes, datetime, hashlib, http.server, json, math, os, re, shutil, signal, socket, socketserver
+import struct, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
+
+VERSION = "0.1.0"
+HERE = os.path.dirname(os.path.realpath(__file__))
+REGISTRY = "registry.ollama.ai"
+
+
+def env(*names, default=None):
+    for n in names:
+        v = os.environ.get(n)
+        if v:
+            return v
+    return default
+
+
+MODELS_DIR = os.path.expanduser(env("ALLMICE_MODELS", "OLLAMA_MODELS", default="~/.ollama/models"))
+CACHE_DIR = os.path.expanduser("~/.cache/allmice")
+DEFAULT_CTX = int(env("ALLMICE_CTX", default="4096"))
+MAX_LOADED = int(env("ALLMICE_MAX_LOADED", "OLLAMA_MAX_LOADED_MODELS", default="1"))
+
+
+def host_port():
+    h = env("ALLMICE_HOST", "OLLAMA_HOST", default="127.0.0.1:11434")
+    h = re.sub(r"^https?://", "", h)
+    if ":" not in h:
+        h += ":11434"
+    host, port = h.rsplit(":", 1)
+    return host or "127.0.0.1", int(port)
+
+
+def now_iso():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def parse_duration(v, default):
+    """keep_alive: seconds (number), '5m', '10s', '1h', '-1' (forever), 0 (unload now). Returns seconds, -1 = forever."""
+    if v is None or v == "":
+        return default
+    if isinstance(v, (int, float)):
+        return -1 if v < 0 else float(v)
+    m = re.fullmatch(r"(-?\d+(?:\.\d+)?)(ms|s|m|h)?", str(v).strip())
+    if not m:
+        return default
+    n = float(m.group(1))
+    if n < 0:
+        return -1
+    return n * {"ms": 0.001, "s": 1, "m": 60, "h": 3600, None: 1}[m.group(2)]
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# model names and store
+# ----------------------------------------------------------------------------------------------------------------------
+class ModelName:
+    def __init__(self, raw):
+        raw = raw.strip()
+        self.host, self.ns, self.tag = REGISTRY, "library", "latest"
+        rest = raw
+        if "@" in rest:
+            rest = rest.split("@")[0]
+        parts = rest.split("/")
+        if len(parts) >= 3:
+            self.host = parts[0]
+            self.ns = parts[1]
+            rest = "/".join(parts[2:])
+        elif len(parts) == 2:
+            if "." in parts[0] or ":" in parts[0] or parts[0] == "localhost":
+                self.host = parts[0]
+                rest = parts[1]
+            else:
+                self.ns = parts[0]
+                rest = parts[1]
+        if ":" in rest:
+            rest, self.tag = rest.rsplit(":", 1)
+        self.name = rest
+        if not self.name:
+            raise ValueError("invalid model name: %r" % raw)
+
+    def short(self):
+        s = self.name if self.ns == "library" and self.host == REGISTRY else "%s/%s" % (self.ns, self.name)
+        if self.host != REGISTRY:
+            s = "%s/%s" % (self.host, s)
+        return "%s:%s" % (s, self.tag)
+
+    def manifest_path(self):
+        return os.path.join(MODELS_DIR, "manifests", self.host, self.ns, self.name, self.tag)
+
+
+def blob_path(digest):
+    return os.path.join(MODELS_DIR, "blobs", digest.replace(":", "-"))
+
+
+def read_manifest(name):
+    p = name.manifest_path()
+    if not os.path.isfile(p):
+        return None
+    with open(p, "rb") as f:
+        raw = f.read()
+    m = json.loads(raw)
+    m["_raw_digest"] = "sha256:" + hashlib.sha256(raw).hexdigest()
+    m["_mtime"] = os.path.getmtime(p)
+    return m
+
+
+def list_models():
+    out = []
+    root = os.path.join(MODELS_DIR, "manifests")
+    for dp, _, files in os.walk(root):
+        for fn in files:
+            rel = os.path.relpath(os.path.join(dp, fn), root).split(os.sep)
+            if len(rel) < 4:
+                continue
+            host, ns, tag = rel[0], rel[1], rel[-1]
+            nm = "/".join(rel[2:-1])
+            try:
+                name = ModelName("%s/%s/%s:%s" % (host, ns, nm, tag))
+                m = read_manifest(name)
+                if m:
+                    out.append((name, m))
+            except Exception:
+                continue
+    out.sort(key=lambda x: -x[1]["_mtime"])
+    return out
+
+
+def layers_of(m, mediatype):
+    return [l for l in m.get("layers", []) if l.get("mediaType") == "application/vnd.ollama.image." + mediatype]
+
+
+def layer_text(m, mediatype):
+    ls = layers_of(m, mediatype)
+    if not ls:
+        return ""
+    try:
+        with open(blob_path(ls[0]["digest"]), "r", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def model_digest(m):
+    for l in m.get("layers", []):
+        if l.get("mediaType") == "application/vnd.docker.distribution.manifest.v2+json":
+            return l["digest"].split(":")[1]
+    return m["_raw_digest"].split(":")[1]
+
+
+def model_size(m):
+    return sum(l.get("size", 0) for l in m.get("layers", [])) + m.get("config", {}).get("size", 0)
+
+
+def model_config(m):
+    try:
+        with open(blob_path(m["config"]["digest"]), "r") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# GGUF metadata (header only)
+# ----------------------------------------------------------------------------------------------------------------------
+_GGUF_SCALARS = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
+_GGUF_KEEP = re.compile(r"^(general\.|.*\.(context_length|embedding_length|block_count|attention\.head_count|attention\.head_count_kv|pooling_type|expert_count)$|tokenizer\.chat_template$|tokenizer\.ggml\.model$)")
+
+
+def read_gguf_meta(path):
+    key = hashlib.sha1(("%s:%d" % (path, os.path.getsize(path))).encode()).hexdigest()
+    cp = os.path.join(CACHE_DIR, "gguf-%s.json" % key)
+    try:
+        with open(cp) as f:
+            return json.load(f)
+    except Exception:
+        pass
+    meta = {}
+    with open(path, "rb", buffering=1 << 20) as f:
+        def rd(fmt):
+            sz = struct.calcsize(fmt)
+            return struct.unpack(fmt, f.read(sz))[0]
+
+        def rstr():
+            n = rd("<Q")
+            return f.read(n)
+
+        def rval(t, keep=True):
+            if t in _GGUF_SCALARS:
+                return rd(_GGUF_SCALARS[t])
+            if t == 8:
+                b = rstr()
+                return b.decode("utf-8", "replace") if keep else None
+            if t == 9:
+                et = rd("<I")
+                n = rd("<Q")
+                if et in _GGUF_SCALARS:
+                    sz = struct.calcsize(_GGUF_SCALARS[et]) * n
+                    if keep and n <= 64:
+                        return [rd(_GGUF_SCALARS[et]) for _ in range(n)]
+                    f.seek(sz, 1)
+                    return None
+                for _ in range(n):
+                    rval(et, False)
+                return None
+            raise ValueError("bad gguf type %d" % t)
+
+        if f.read(4) != b"GGUF":
+            raise ValueError("not a GGUF file")
+        rd("<I")
+        rd("<Q")
+        nkv = rd("<Q")
+        for _ in range(nkv):
+            k = rstr().decode()
+            t = rd("<I")
+            keep = bool(_GGUF_KEEP.match(k))
+            v = rval(t, keep)
+            if keep and v is not None:
+                meta[k] = v
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    try:
+        with open(cp, "w") as f:
+            json.dump(meta, f)
+    except OSError:
+        pass
+    return meta
+
+
+def human_params(meta, size_bytes):
+    n = meta.get("general.parameter_count")
+    if not n:
+        return ""
+    for div, suf in ((1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")):
+        if n >= div:
+            v = n / div
+            return ("%.1f%s" % (v, suf)).replace(".0" + suf, suf) if v < 100 else "%d%s" % (v, suf)
+    return str(n)
+
+
+FTYPE_NAMES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 7: "Q8_0", 8: "Q5_0", 9: "Q5_1", 10: "Q2_K", 11: "Q3_K_S", 12: "Q3_K_M", 13: "Q3_K_L",
+               14: "Q4_K_S", 15: "Q4_K_M", 16: "Q5_K_S", 17: "Q5_K_M", 18: "Q6_K", 32: "BF16"}
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# registry client (pull)
+# ----------------------------------------------------------------------------------------------------------------------
+class PullError(Exception):
+    pass
+
+
+def _http_json(url, headers=None):
+    req = urllib.request.Request(url, headers=headers or {})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.loads(r.read()), r.headers
+
+
+def pull_model(raw_name, emit):
+    name = ModelName(raw_name)
+    base = "https://%s/v2/%s/%s" % (name.host, name.ns, name.name)
+    emit({"status": "pulling manifest"})
+    accept = "application/vnd.docker.distribution.manifest.v2+json"
+    try:
+        manifest_raw, _ = _fetch_bytes(base + "/manifests/" + name.tag, {"Accept": accept})
+    except urllib.error.HTTPError as e:
+        raise PullError("pull model manifest: %s" % ("file does not exist" if e.code == 404 else "HTTP %d" % e.code))
+    except urllib.error.URLError as e:
+        raise PullError("pull model manifest: %s" % e.reason)
+    manifest = json.loads(manifest_raw)
+    if manifest.get("mediaType", "").endswith("manifest.list.v2+json"):
+        pick = next((x for x in manifest.get("manifests", []) if x.get("runner", "llamacpp") == "llamacpp" or x.get("format") == "gguf"), None)
+        if not pick:
+            raise PullError("no compatible manifest in manifest list")
+        manifest_raw, _ = _fetch_bytes(base + "/manifests/" + pick["digest"], {"Accept": accept})
+        manifest = json.loads(manifest_raw)
+    todo = [manifest["config"]] + manifest.get("layers", [])
+    os.makedirs(os.path.join(MODELS_DIR, "blobs"), exist_ok=True)
+    for layer in todo:
+        digest, size = layer["digest"], layer.get("size", 0)
+        dst = blob_path(digest)
+        label = "pulling " + digest.split(":")[1][:12]
+        if os.path.isfile(dst) and os.path.getsize(dst) == size:
+            emit({"status": label, "digest": digest, "total": size, "completed": size})
+            continue
+        part = dst + "-partial"
+        have = os.path.getsize(part) if os.path.isfile(part) else 0
+        h = hashlib.sha256()
+        if have:
+            with open(part, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+        headers = {"Range": "bytes=%d-" % have} if have else {}
+        req = urllib.request.Request(base + "/blobs/" + digest, headers=headers)
+        try:
+            resp = urllib.request.urlopen(req, timeout=60)
+        except urllib.error.HTTPError as e:
+            if e.code == 416:
+                os.remove(part)
+                raise PullError("bad partial file, retry")
+            raise PullError("pull blob: HTTP %d" % e.code)
+        if have and resp.status != 206:
+            have = 0
+            h = hashlib.sha256()
+        done, last = have, 0.0
+        with open(part, "ab" if have else "wb") as f:
+            while True:
+                chunk = resp.read(1 << 20)
+                if not chunk:
+                    break
+                f.write(chunk)
+                h.update(chunk)
+                done += len(chunk)
+                t = time.time()
+                if t - last > 0.25:
+                    emit({"status": label, "digest": digest, "total": size, "completed": done})
+                    last = t
+        emit({"status": label, "digest": digest, "total": size, "completed": done})
+        emit({"status": "verifying sha256 digest"})
+        if "sha256:" + h.hexdigest() != digest:
+            os.remove(part)
+            raise PullError("digest mismatch for %s, please retry" % digest)
+        os.replace(part, dst)
+    emit({"status": "writing manifest"})
+    mp = name.manifest_path()
+    os.makedirs(os.path.dirname(mp), exist_ok=True)
+    with open(mp, "wb") as f:
+        f.write(manifest_raw)
+    emit({"status": "success"})
+
+
+def _fetch_bytes(url, headers=None):
+    req = urllib.request.Request(url, headers=headers or {})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return r.read(), r.headers
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# engine manager (one llmice-server process per loaded model)
+# ----------------------------------------------------------------------------------------------------------------------
+def find_engine():
+    cands = [os.environ.get("ALLMICE_ENGINE"), os.path.join(HERE, "..", "build", "bin", "llmice-server"),
+             os.path.join(HERE, "llmice-server"), shutil.which("llmice-server")]
+    for c in cands:
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return os.path.realpath(c)
+    return None
+
+
+def _pdeathsig():
+    try:
+        ctypes.CDLL("libc.so.6").prctl(1, signal.SIGTERM)
+    except Exception:
+        pass
+
+
+class _Spawner:
+    """PR_SET_PDEATHSIG fires when the spawning *thread* exits, so every engine is spawned from one permanent thread."""
+
+    def __init__(self):
+        import queue
+        self.q = queue.Queue()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        while True:
+            cmd, log, box, ev = self.q.get()
+            try:
+                box.append(subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, preexec_fn=_pdeathsig))
+            except Exception as e:
+                box.append(e)
+            ev.set()
+
+    def spawn(self, cmd, log):
+        box, ev = [], threading.Event()
+        self.q.put((cmd, log, box, ev))
+        ev.wait()
+        if isinstance(box[0], Exception):
+            raise box[0]
+        return box[0]
+
+
+_SPAWNER = None
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def default_threads():
+    """(logical, decode) thread counts. Decode is memory-bound: on SMT CPUs one extra thread per two physical
+    cores matches all-logical speed with about 20% less CPU time (measured on a 2c/4t laptop). Prompt
+    processing is compute-bound and uses every logical CPU."""
+    logical = os.cpu_count() or 4
+    try:
+        sib = set()
+        base = "/sys/devices/system/cpu"
+        for d in os.listdir(base):
+            if d.startswith("cpu") and d[3:].isdigit():
+                with open("%s/%s/topology/thread_siblings_list" % (base, d)) as f:
+                    sib.add(f.read().strip())
+        phys = len(sib) or logical
+    except OSError:
+        phys = logical
+    if phys >= logical:
+        return logical, logical
+    return logical, min(logical, phys + max(1, phys // 2))
+
+
+class Engine:
+    def __init__(self, name, path, mmproj, ctx, embedding, lora):
+        self.name, self.path, self.mmproj, self.ctx, self.embedding, self.lora = name, path, mmproj, ctx, embedding, lora
+        self.port = free_port()
+        self.proc = None
+        self.busy = 0
+        self.expires = time.time() + 300
+        self.keep_alive = 300
+        self.loaded_at = time.time()
+        self.load_ns = 0
+        self.threads, self.threads_batch = 0, 0
+        self.idle_drop = 0
+        self.size = os.path.getsize(path)
+
+    def rss(self):
+        """Resident memory of the engine process in bytes (0 if unavailable)."""
+        try:
+            with open("/proc/%d/status" % self.proc.pid) as f:
+                for ln in f:
+                    if ln.startswith("VmRSS:"):
+                        return int(ln.split()[1]) * 1024
+        except (OSError, AttributeError, ValueError):
+            pass
+        return 0
+
+    def start(self):
+        exe = find_engine()
+        if not exe:
+            raise RuntimeError("llmice-server not found; build llmice.cpp or set ALLMICE_ENGINE")
+        logical, decode = default_threads()
+        threads = env("ALLMICE_THREADS", "OLLAMA_NUM_THREAD", default=str(decode))
+        batch = env("ALLMICE_THREADS_BATCH", default=str(logical))
+        self.threads, self.threads_batch = int(threads), int(batch)
+        cmd = [exe, "-m", self.path, "--host", "127.0.0.1", "--port", str(self.port), "-t", threads, "-tb", batch, "-c", str(self.ctx), "-np", "1",
+               "--jinja", "--reasoning-format", "deepseek", "--no-webui", "--cache-reuse", "256"]
+        # lazy tensor reads: lookup-only tables (e.g. per-layer embeddings) stay on disk, same speed, less RAM
+        cmd += ["--lazy-mode", env("ALLMICE_LAZY", default="on")]
+        # idle drop: after N idle seconds the weights leave RAM (process, context and KV cache stay); the next
+        # request reads them back sequentially. Off by default: waking costs about 8 s for a 5 GB model on SATA.
+        # MoE models: page an expert out of RAM when the router has not picked it for N seconds (untested on real MoE models)
+        expert_idle = env("ALLMICE_EXPERT_IDLE", default="0")
+        try:
+            if float(expert_idle) > 0:
+                os.environ["LLMICE_EXPERT_IDLE_S"] = expert_idle
+        except ValueError:
+            pass
+        idle_drop = env("ALLMICE_IDLE_DROP", default="0")
+        if idle_drop.isdigit() and int(idle_drop) > 0:
+            cmd += ["--idle-drop-seconds", idle_drop]
+            self.idle_drop = int(idle_drop)
+        spec = env("ALLMICE_SPEC", default="ngram-mod")
+        if spec != "none" and not self.embedding:
+            cmd += ["--spec-type", spec]
+        if self.embedding:
+            cmd += ["--embedding"]
+        if self.mmproj:
+            cmd += ["--mmproj", self.mmproj]
+        if self.lora:
+            cmd += ["--lora", ",".join(self.lora)]
+        os.makedirs(os.path.join(CACHE_DIR, "logs"), exist_ok=True)
+        log = open(os.path.join(CACHE_DIR, "logs", re.sub(r"[^\w.-]", "_", self.name) + ".log"), "wb")
+        t0 = time.time()
+        global _SPAWNER
+        if _SPAWNER is None:
+            _SPAWNER = _Spawner()
+        self.proc = _SPAWNER.spawn(cmd, log)
+        deadline = t0 + 600
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
+                raise RuntimeError("engine exited with code %s (see %s)" % (self.proc.returncode, log.name))
+            try:
+                with urllib.request.urlopen("http://127.0.0.1:%d/health" % self.port, timeout=2) as r:
+                    if r.status == 200:
+                        break
+            except Exception:
+                time.sleep(0.15)
+        else:
+            self.stop()
+            raise RuntimeError("engine start timed out")
+        self.load_ns = int((time.time() - t0) * 1e9)
+
+    def stop(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(8)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+
+    def alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def url(self, path):
+        return "http://127.0.0.1:%d%s" % (self.port, path)
+
+
+class Manager:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.engines = {}
+        self.default_keep = parse_duration(env("ALLMICE_KEEP_ALIVE", "OLLAMA_KEEP_ALIVE", default="5m"), 300)
+        threading.Thread(target=self._reaper, daemon=True).start()
+        atexit.register(self.stop_all)
+
+    def resolve(self, raw):
+        name = ModelName(raw)
+        m = read_manifest(name)
+        if not m:
+            raise KeyError("model '%s' not found" % raw)
+        mp = layers_of(m, "model")
+        if not mp:
+            raise KeyError("model '%s' has no weights layer" % raw)
+        return name, m, blob_path(mp[0]["digest"])
+
+    def acquire(self, raw, ctx=None, need_mmproj=False, keep_alive=None):
+        """Return a loaded Engine with busy incremented. Caller must call release()."""
+        name, m, path = self.resolve(raw)
+        key = name.short()
+        meta = read_gguf_meta(path)
+        embedding = any(k.endswith(".pooling_type") for k in meta) and "general.architecture" in meta and meta["general.architecture"] in ("bert", "nomic-bert", "jina-bert-v2", "modern-bert", "neo-bert")
+        mctx = next((v for k, v in meta.items() if k.endswith(".context_length") and isinstance(v, int)), DEFAULT_CTX)
+        want_ctx = min(int(ctx or DEFAULT_CTX), mctx) if mctx else int(ctx or DEFAULT_CTX)
+        proj = layers_of(m, "projector")
+        mmproj = blob_path(proj[0]["digest"]) if (proj and need_mmproj) else None
+        lora = [blob_path(l["digest"]) for l in layers_of(m, "adapter")] or None
+        with self.lock:
+            e = self.engines.get(key)
+            if e and e.alive() and e.ctx == want_ctx and (mmproj is None or e.mmproj) and e.embedding == embedding:
+                e.busy += 1
+                self._touch(e, keep_alive)
+                return e
+            if e:
+                self._unload(key)
+            while len(self.engines) >= MAX_LOADED:
+                idle = [k for k, x in self.engines.items() if x.busy == 0]
+                if not idle:
+                    break
+                self._unload(min(idle, key=lambda k: self.engines[k].expires))
+            e = Engine(key, path, mmproj, want_ctx, embedding, lora)
+            e.start()
+            e.busy += 1
+            self.engines[key] = e
+            self._touch(e, keep_alive)
+            return e
+
+    def _touch(self, e, keep_alive):
+        ka = parse_duration(keep_alive, self.default_keep if keep_alive is None else self.default_keep)
+        e.keep_alive = ka
+        e.expires = float("inf") if ka < 0 else time.time() + ka
+
+    def release(self, e, keep_alive=None):
+        with self.lock:
+            e.busy = max(0, e.busy - 1)
+            if keep_alive is not None:
+                self._touch(e, keep_alive)
+            else:
+                self._touch(e, None) if e.keep_alive == self.default_keep else self._touch(e, e.keep_alive)
+            if e.expires <= time.time() and e.busy == 0:
+                self._unload(e.name)
+
+    def _unload(self, key):
+        e = self.engines.pop(key, None)
+        if e:
+            e.stop()
+
+    def unload(self, raw):
+        key = ModelName(raw).short()
+        with self.lock:
+            self._unload(key)
+
+    def wake(self, raw):
+        """Wake hint: if the model is loaded and its weights were paged out by ALLMICE_IDLE_DROP, start reading them back
+        now so the next request does not wait for the SSD. Returns True if an engine was told."""
+        key = ModelName(raw).short()
+        with self.lock:
+            e = self.engines.get(key)
+            port = e.port if e and e.alive() else None
+        if port is None:
+            return False
+        try:
+            req = urllib.request.Request("http://127.0.0.1:%d/wake" % port, b"", method="POST")
+            with urllib.request.urlopen(req, timeout=5):
+                return True
+        except Exception:
+            return False
+
+    def stop_all(self):
+        with self.lock:
+            for k in list(self.engines):
+                self._unload(k)
+
+    def _reaper(self):
+        while True:
+            time.sleep(1)
+            with self.lock:
+                for k, e in list(self.engines.items()):
+                    if not e.alive() or (e.busy == 0 and e.expires <= time.time()):
+                        self._unload(k)
+
+    def ps(self):
+        with self.lock:
+            return [e for e in self.engines.values() if e.alive()]
+
+
+MGR = None
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# option / request translation
+# ----------------------------------------------------------------------------------------------------------------------
+def parse_params_layer(text):
+    try:
+        d = json.loads(text) if text.strip() else {}
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def default_options(m):
+    return parse_params_layer(layer_text(m, "params"))
+
+
+SAMPLING_MAP = {"temperature": "temperature", "top_p": "top_p", "top_k": "top_k", "min_p": "min_p", "seed": "seed",
+                "repeat_penalty": "repeat_penalty", "presence_penalty": "presence_penalty", "frequency_penalty": "frequency_penalty",
+                "repeat_last_n": "repeat_last_n", "mirostat": "mirostat", "mirostat_tau": "mirostat_tau", "mirostat_eta": "mirostat_eta",
+                "typical_p": "typical_p", "tfs_z": None}
+
+
+def build_sampling(opts):
+    out = {}
+    for k, dst in SAMPLING_MAP.items():
+        if dst and k in opts and opts[k] is not None:
+            out[dst] = opts[k]
+    npred = opts.get("num_predict")
+    if isinstance(npred, int) and npred >= 0:
+        out["n_predict"] = npred
+    stop = opts.get("stop")
+    if stop:
+        out["stop"] = [stop] if isinstance(stop, str) else list(stop)
+    return out
+
+
+def resolve_format(fmt):
+    if not fmt:
+        return None
+    if fmt == "json":
+        return {"type": "json_object"}
+    if isinstance(fmt, dict):
+        return {"type": "json_schema", "json_schema": {"name": "output", "schema": fmt, "strict": True}}
+    return None
+
+
+def to_openai_messages(messages, system=None):
+    out = []
+    if system:
+        out.append({"role": "system", "content": system})
+    for msg in messages:
+        role = msg.get("role", "user")
+        content = msg.get("content", "") or ""
+        images = msg.get("images") or []
+        entry = {"role": role}
+        if images:
+            parts = [{"type": "text", "text": content}] if content else []
+            for im in images:
+                if isinstance(im, str):
+                    parts.append({"type": "image_url", "image_url": {"url": "data:image/png;base64," + im}})
+            entry["content"] = parts
+        else:
+            entry["content"] = content
+        if msg.get("tool_calls"):
+            entry["tool_calls"] = [{"id": tc.get("id", "call_%d" % i), "type": "function",
+                                    "function": {"name": tc["function"]["name"],
+                                                 "arguments": json.dumps(tc["function"].get("arguments", {}))}}
+                                   for i, tc in enumerate(msg["tool_calls"])]
+        if role == "tool":
+            entry["tool_call_id"] = msg.get("tool_call_id", msg.get("tool_name", "call_0"))
+            if msg.get("tool_name"):
+                entry["name"] = msg["tool_name"]
+        out.append(entry)
+    return out
+
+
+def from_openai_tool_calls(tcs):
+    out = []
+    for tc in tcs or []:
+        fn = tc.get("function", {})
+        args = fn.get("arguments", {})
+        if isinstance(args, str):
+            try:
+                args = json.loads(args) if args else {}
+            except Exception:
+                args = {}
+        out.append({"function": {"name": fn.get("name", ""), "arguments": args}})
+    return out
+
+
+def upstream_json(url, payload, stream=False, timeout=3600):
+    req = urllib.request.Request(url, json.dumps(payload).encode(), {"Content-Type": "application/json"})
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+def sse_events(resp):
+    for raw in resp:
+        line = raw.decode("utf-8", "replace").strip()
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if data == "[DONE]":
+            return
+        try:
+            yield json.loads(data)
+        except ValueError:
+            continue
+
+
+def chat_payload(model_opts, req, messages, stream, tools=None):
+    opts = dict(model_opts)
+    opts.update(req.get("options") or {})
+    body = {"messages": messages, "stream": stream, "cache_prompt": True}
+    s = build_sampling(opts)
+    if "n_predict" in s:
+        body["max_tokens"] = s.pop("n_predict")
+    body.update(s)
+    rf = resolve_format(req.get("format"))
+    if rf:
+        body["response_format"] = rf
+    if tools:
+        body["tools"] = tools
+    think = req.get("think")
+    if think is not None and not isinstance(think, str):
+        body["chat_template_kwargs"] = {"enable_thinking": bool(think)}
+    if stream:
+        body["stream_options"] = {"include_usage": True}
+    return body, opts
+
+
+def stats_from(t0, load_ns, timings, usage):
+    total = int((time.time() - t0) * 1e9)
+    pe = int((timings or {}).get("prompt_n", (usage or {}).get("prompt_tokens", 0)))
+    ev = int((timings or {}).get("predicted_n", (usage or {}).get("completion_tokens", 0)))
+    return {"total_duration": total, "load_duration": load_ns,
+            "prompt_eval_count": pe, "prompt_eval_duration": int((timings or {}).get("prompt_ms", 0) * 1e6),
+            "eval_count": ev, "eval_duration": int((timings or {}).get("predicted_ms", 0) * 1e6)}
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# HTTP API
+# ----------------------------------------------------------------------------------------------------------------------
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "allmice/" + VERSION
+
+    def log_message(self, fmt, *args):
+        if os.environ.get("ALLMICE_DEBUG"):
+            sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
+
+    # -- helpers
+    def _body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n == 0:
+            return {}
+        try:
+            return json.loads(self.rfile.read(n))
+        except ValueError:
+            raise ApiError(400, "invalid JSON")
+
+    def _send(self, code, obj=None, raw=None, ctype="application/json; charset=utf-8"):
+        data = raw if raw is not None else (json.dumps(obj).encode() if obj is not None else b"")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def _start_stream(self, ctype="application/x-ndjson"):
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+
+    def _chunk(self, data):
+        if isinstance(data, dict):
+            data = (json.dumps(data) + "\n").encode()
+        self.wfile.write(("%x\r\n" % len(data)).encode() + data + b"\r\n")
+        self.wfile.flush()
+
+    def _end_stream(self):
+        self.wfile.write(b"0\r\n\r\n")
+        self.wfile.flush()
+
+    def _err(self, code, msg):
+        self._send(code, {"error": msg})
+
+    # -- routing
+    def do_HEAD(self):
+        self._route("HEAD")
+
+    def do_GET(self):
+        self._route("GET")
+
+    def do_POST(self):
+        self._route("POST")
+
+    def do_DELETE(self):
+        self._route("DELETE")
+
+    def _route(self, method):
+        path = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
+        try:
+            table = {
+                ("GET", "/"): lambda: self._send(200, raw=b"Allmice is running", ctype="text/plain; charset=utf-8"),
+                ("HEAD", "/"): lambda: self._send(200, raw=b"", ctype="text/plain; charset=utf-8"),
+                ("GET", "/api/version"): lambda: self._send(200, {"version": VERSION}),
+                ("GET", "/api/tags"): self.api_tags, ("HEAD", "/api/tags"): self.api_tags,
+                ("GET", "/api/ps"): self.api_ps,
+                ("POST", "/api/show"): self.api_show,
+                ("POST", "/api/wake"): self.api_wake,
+                ("POST", "/api/generate"): self.api_generate,
+                ("POST", "/api/chat"): self.api_chat,
+                ("POST", "/api/embed"): self.api_embed, ("POST", "/api/embeddings"): self.api_embeddings,
+                ("POST", "/api/pull"): self.api_pull,
+                ("POST", "/api/push"): lambda: self._err(501, "push is not supported by allmice"),
+                ("POST", "/api/create"): self.api_create,
+                ("POST", "/api/copy"): self.api_copy,
+                ("DELETE", "/api/delete"): self.api_delete,
+                ("GET", "/v1/models"): self.v1_models,
+                ("POST", "/v1/chat/completions"): lambda: self.v1_proxy("/v1/chat/completions"),
+                ("POST", "/v1/completions"): lambda: self.v1_proxy("/v1/completions"),
+                ("POST", "/v1/embeddings"): lambda: self.v1_proxy("/v1/embeddings"),
+            }
+            fn = table.get((method, path))
+            if fn is None and method == "GET" and path.startswith("/v1/models/"):
+                fn = lambda: self.v1_model(path[len("/v1/models/"):])
+            if fn is None:
+                return self._err(404, "404 page not found")
+            fn()
+        except ApiError as e:
+            self._try_err(e.code, e.msg)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except KeyError as e:
+            self._try_err(404, str(e.args[0]) if e.args else "not found")
+        except urllib.error.HTTPError as e:
+            self._try_err(e.code, "engine error: " + e.read().decode("utf-8", "replace")[:500])
+        except Exception as e:
+            import traceback
+            if os.environ.get("ALLMICE_DEBUG"):
+                traceback.print_exc()
+            self._try_err(500, "%s: %s" % (type(e).__name__, e))
+
+    def _try_err(self, code, msg):
+        try:
+            self._err(code, msg)
+        except Exception:
+            pass
+
+    # -- model info endpoints
+    def api_tags(self):
+        models = []
+        for name, m in list_models():
+            mp = layers_of(m, "model")
+            meta, cfg = {}, model_config(m)
+            if mp:
+                try:
+                    meta = read_gguf_meta(blob_path(mp[0]["digest"]))
+                except Exception:
+                    pass
+            models.append({"name": name.short(), "model": name.short(),
+                           "modified_at": datetime.datetime.fromtimestamp(m["_mtime"], datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+                           "size": model_size(m), "digest": model_digest(m),
+                           "details": {"parent_model": "", "format": "gguf", "family": cfg.get("model_family", meta.get("general.architecture", "")),
+                                       "families": cfg.get("model_families") or [meta.get("general.architecture", "")],
+                                       "parameter_size": cfg.get("model_type") or human_params(meta, 0),
+                                       "quantization_level": cfg.get("file_type", "")}})
+        self._send(200, {"models": models})
+
+    def api_wake(self):
+        req = self._body()
+        raw = req.get("model") or req.get("name")
+        if not raw:
+            raise ApiError(400, "model is required")
+        self._send(200, {"model": raw, "woken": MGR.wake(raw)})
+
+    def api_ps(self):
+        out = []
+        for e in MGR.ps():
+            exp = datetime.datetime.fromtimestamp(e.expires, datetime.timezone.utc).isoformat().replace("+00:00", "Z") if e.expires != float("inf") else "0001-01-01T00:00:00Z"
+            out.append({"name": e.name, "model": e.name, "size": e.size, "digest": "", "details": {"format": "gguf"},
+                        "expires_at": exp, "size_vram": 0, "context_length": e.ctx,
+                        "rss": e.rss(), "load_duration": e.load_ns, "threads": e.threads, "threads_batch": e.threads_batch, "idle_drop": e.idle_drop})
+        self._send(200, {"models": out})
+
+    def api_show(self):
+        req = self._body()
+        raw = req.get("model") or req.get("name")
+        if not raw:
+            raise ApiError(400, "model is required")
+        name, m, path = MGR.resolve(raw)
+        meta = read_gguf_meta(path)
+        cfg = model_config(m)
+        tmpl = meta.get("tokenizer.chat_template", "") or ""
+        caps = ["completion"]
+        if layers_of(m, "projector"):
+            caps.append("vision")
+        if "tools" in tmpl:
+            caps.append("tools")
+        if "think" in tmpl:
+            caps.append("thinking")
+        opts = default_options(m)
+        params = "\n".join("%-30s %s" % (k, json.dumps(v) if not isinstance(v, str) else v) for k, v in opts.items())
+        info = {k: v for k, v in meta.items() if k.startswith("general.") or k.endswith(("context_length", "embedding_length", "block_count"))}
+        res = {"license": layer_text(m, "license"), "modelfile": self._modelfile(name, m), "parameters": params,
+               "template": layer_text(m, "template") or "{{ .Prompt }}",
+               "details": {"parent_model": "", "format": "gguf", "family": cfg.get("model_family", meta.get("general.architecture", "")),
+                           "families": cfg.get("model_families") or [], "parameter_size": cfg.get("model_type") or human_params(meta, 0),
+                           "quantization_level": cfg.get("file_type", "")},
+               "model_info": info, "capabilities": caps,
+               "modified_at": datetime.datetime.fromtimestamp(m["_mtime"], datetime.timezone.utc).isoformat().replace("+00:00", "Z")}
+        sysm = layer_text(m, "system")
+        if sysm:
+            res["system"] = sysm
+        self._send(200, res)
+
+    def _modelfile(self, name, m):
+        lines = ["# Modelfile generated by allmice", "FROM " + blob_path(layers_of(m, "model")[0]["digest"])]
+        t = layer_text(m, "template")
+        if t:
+            lines.append('TEMPLATE """%s"""' % t)
+        s = layer_text(m, "system")
+        if s:
+            lines.append('SYSTEM """%s"""' % s)
+        for k, v in default_options(m).items():
+            for item in (v if isinstance(v, list) else [v]):
+                lines.append("PARAMETER %s %s" % (k, item))
+        return "\n".join(lines) + "\n"
+
+    # -- generation endpoints
+    def _model_req(self, req):
+        raw = req.get("model")
+        if not raw:
+            raise ApiError(400, "model is required")
+        return raw
+
+    def _has_images(self, req):
+        if req.get("images"):
+            return True
+        return any(msg.get("images") for msg in req.get("messages") or [])
+
+    def api_chat(self):
+        req = self._body()
+        raw = self._model_req(req)
+        name, m, _ = MGR.resolve(raw)
+        stream = req.get("stream", True)
+        opts_req = req.get("options") or {}
+        keep = req.get("keep_alive")
+        msgs = req.get("messages") or []
+        if not msgs:
+            return self._load_only(raw, req, "chat")
+        pre = []
+        sysm = layer_text(m, "system")
+        if sysm and not any(x.get("role") == "system" for x in msgs):
+            pre.append({"role": "system", "content": sysm})
+        e = MGR.acquire(raw, opts_req.get("num_ctx"), self._has_images(req), keep)
+        try:
+            tools = req.get("tools")
+            body, _ = chat_payload(default_options(m), req, to_openai_messages(pre + msgs), stream and not tools, tools)
+            t0 = time.time()
+            if not stream or tools:
+                with upstream_json(e.url("/v1/chat/completions"), dict(body, stream=False)) as r:
+                    d = json.loads(r.read())
+                ch = d["choices"][0]
+                msg = {"role": "assistant", "content": ch["message"].get("content") or ""}
+                if ch["message"].get("reasoning_content"):
+                    msg["thinking"] = ch["message"]["reasoning_content"]
+                if ch["message"].get("tool_calls"):
+                    msg["tool_calls"] = from_openai_tool_calls(ch["message"]["tool_calls"])
+                out = {"model": raw, "created_at": now_iso(), "message": msg,
+                       "done_reason": "stop" if ch.get("finish_reason") in ("tool_calls", "stop", None) else "length", "done": True}
+                out.update(stats_from(t0, e.load_ns, d.get("timings"), d.get("usage")))
+                if stream:
+                    self._start_stream()
+                    self._chunk(out)
+                    self._end_stream()
+                else:
+                    self._send(200, out)
+                return
+            self._start_stream()
+            last_t, usage, reason = None, None, "stop"
+            with upstream_json(e.url("/v1/chat/completions"), body) as r:
+                for ev in sse_events(r):
+                    if ev.get("timings"):
+                        last_t = ev["timings"]
+                    if ev.get("usage"):
+                        usage = ev["usage"]
+                    for ch in ev.get("choices") or []:
+                        delta = ch.get("delta") or {}
+                        if ch.get("finish_reason"):
+                            reason = "length" if ch["finish_reason"] == "length" else "stop"
+                        c, th = delta.get("content") or "", delta.get("reasoning_content") or ""
+                        if c or th:
+                            msg = {"role": "assistant", "content": c}
+                            if th:
+                                msg["thinking"] = th
+                            self._chunk({"model": raw, "created_at": now_iso(), "message": msg, "done": False})
+            fin = {"model": raw, "created_at": now_iso(), "message": {"role": "assistant", "content": ""}, "done_reason": reason, "done": True}
+            fin.update(stats_from(t0, e.load_ns, last_t, usage))
+            self._chunk(fin)
+            self._end_stream()
+        finally:
+            MGR.release(e, keep)
+
+    def api_generate(self):
+        req = self._body()
+        raw = self._model_req(req)
+        name, m, _ = MGR.resolve(raw)
+        stream = req.get("stream", True)
+        keep = req.get("keep_alive")
+        opts_req = req.get("options") or {}
+        prompt = req.get("prompt", "")
+        if prompt == "" and not req.get("suffix"):
+            return self._load_only(raw, req, "generate")
+        e = MGR.acquire(raw, opts_req.get("num_ctx"), self._has_images(req), keep)
+        try:
+            t0 = time.time()
+            sysm = req.get("system") or layer_text(m, "system")
+            if req.get("raw") or req.get("suffix"):
+                body = {"prompt": prompt, "stream": stream, "cache_prompt": True}
+                opts = dict(default_options(m))
+                opts.update(opts_req)
+                s = build_sampling(opts)
+                body.update(s)
+                rf = resolve_format(req.get("format"))
+                if rf and rf.get("type") == "json_schema":
+                    body["json_schema"] = rf["json_schema"]["schema"]
+                if stream:
+                    self._start_stream()
+                    last_t, stop_type = None, None
+                    with upstream_json(e.url("/completion"), body) as r:
+                        for ev in sse_events(r):
+                            if ev.get("stop"):
+                                last_t, stop_type = ev.get("timings"), ev.get("stop_type")
+                                continue
+                            if ev.get("content"):
+                                self._chunk({"model": raw, "created_at": now_iso(), "response": ev["content"], "done": False})
+                    fin = {"model": raw, "created_at": now_iso(), "response": "", "done": True, "done_reason": "length" if stop_type == "limit" else "stop"}
+                    fin.update(stats_from(t0, e.load_ns, last_t, None))
+                    self._chunk(fin)
+                    self._end_stream()
+                else:
+                    with upstream_json(e.url("/completion"), body) as r:
+                        d = json.loads(r.read())
+                    out = {"model": raw, "created_at": now_iso(), "response": d.get("content", ""), "done": True,
+                           "done_reason": "length" if d.get("stop_type") == "limit" else "stop"}
+                    out.update(stats_from(t0, e.load_ns, d.get("timings"), None))
+                    self._send(200, out)
+                return
+            user = {"role": "user", "content": prompt}
+            if req.get("images"):
+                user["images"] = req["images"]
+            body, _ = chat_payload(default_options(m), req, to_openai_messages([user], sysm), stream)
+            if not stream:
+                with upstream_json(e.url("/v1/chat/completions"), dict(body, stream=False)) as r:
+                    d = json.loads(r.read())
+                ch = d["choices"][0]
+                out = {"model": raw, "created_at": now_iso(), "response": ch["message"].get("content") or "", "done": True,
+                       "done_reason": "length" if ch.get("finish_reason") == "length" else "stop"}
+                if ch["message"].get("reasoning_content"):
+                    out["thinking"] = ch["message"]["reasoning_content"]
+                out.update(stats_from(t0, e.load_ns, d.get("timings"), d.get("usage")))
+                return self._send(200, out)
+            self._start_stream()
+            last_t, usage, reason = None, None, "stop"
+            with upstream_json(e.url("/v1/chat/completions"), body) as r:
+                for ev in sse_events(r):
+                    if ev.get("timings"):
+                        last_t = ev["timings"]
+                    if ev.get("usage"):
+                        usage = ev["usage"]
+                    for ch in ev.get("choices") or []:
+                        delta = ch.get("delta") or {}
+                        if ch.get("finish_reason"):
+                            reason = "length" if ch["finish_reason"] == "length" else "stop"
+                        c, th = delta.get("content") or "", delta.get("reasoning_content") or ""
+                        if c or th:
+                            chunk = {"model": raw, "created_at": now_iso(), "response": c, "done": False}
+                            if th:
+                                chunk["thinking"] = th
+                            self._chunk(chunk)
+            fin = {"model": raw, "created_at": now_iso(), "response": "", "done": True, "done_reason": reason}
+            fin.update(stats_from(t0, e.load_ns, last_t, usage))
+            self._chunk(fin)
+            self._end_stream()
+        finally:
+            MGR.release(e, keep)
+
+    def _load_only(self, raw, req, kind):
+        keep = req.get("keep_alive")
+        ka = parse_duration(keep, MGR.default_keep)
+        if ka == 0:
+            MGR.unload(raw)
+            reason = "unload"
+        else:
+            t_load = time.time()
+            e = MGR.acquire(raw, (req.get("options") or {}).get("num_ctx"), False, keep)
+            MGR.release(e, keep)
+            reason = "load"
+        base = {"model": raw, "created_at": now_iso(), "done": True, "done_reason": reason}
+        if reason == "load":
+            fresh = (time.time() - e.loaded_at) < e.load_ns / 1e9 + 2
+            base["load_duration"] = e.load_ns if fresh else 0
+            base["total_duration"] = int((time.time() - t_load) * 1e9)
+        if kind == "chat":
+            base["message"] = {"role": "assistant", "content": ""}
+        else:
+            base["response"] = ""
+        self._send(200, base)
+
+    # -- embeddings
+    def _embed(self, raw, inputs, keep, opts):
+        e = MGR.acquire(raw, (opts or {}).get("num_ctx"), False, keep)
+        try:
+            t0 = time.time()
+            with upstream_json(e.url("/v1/embeddings"), {"input": inputs, "model": raw}) as r:
+                d = json.loads(r.read())
+            vecs = []
+            for item in sorted(d["data"], key=lambda x: x.get("index", 0)):
+                v = item["embedding"]
+                n = math.sqrt(sum(x * x for x in v)) or 1.0
+                vecs.append([x / n for x in v])
+            return vecs, d.get("usage", {}).get("prompt_tokens", 0), int((time.time() - t0) * 1e9), e.load_ns
+        finally:
+            MGR.release(e, keep)
+
+    def api_embed(self):
+        req = self._body()
+        raw = self._model_req(req)
+        inp = req.get("input")
+        if inp is None:
+            raise ApiError(400, "input is required")
+        vecs, ntok, total, load = self._embed(raw, [inp] if isinstance(inp, str) else inp, req.get("keep_alive"), req.get("options"))
+        self._send(200, {"model": raw, "embeddings": vecs, "total_duration": total, "load_duration": load, "prompt_eval_count": ntok})
+
+    def api_embeddings(self):
+        req = self._body()
+        raw = self._model_req(req)
+        vecs, _, _, _ = self._embed(raw, [req.get("prompt", "")], req.get("keep_alive"), req.get("options"))
+        self._send(200, {"embedding": vecs[0]})
+
+    # -- model management
+    def api_pull(self):
+        req = self._body()
+        raw = req.get("model") or req.get("name")
+        if not raw:
+            raise ApiError(400, "model is required")
+        if req.get("stream", True):
+            self._start_stream()
+            try:
+                pull_model(raw, self._chunk)
+            except PullError as e:
+                self._chunk({"error": str(e)})
+            self._end_stream()
+        else:
+            try:
+                pull_model(raw, lambda d: None)
+            except PullError as e:
+                raise ApiError(500, str(e))
+            self._send(200, {"status": "success"})
+
+    def api_copy(self):
+        req = self._body()
+        src, dst = ModelName(req.get("source", "")), ModelName(req.get("destination", ""))
+        if not os.path.isfile(src.manifest_path()):
+            raise ApiError(404, "model '%s' not found" % req.get("source"))
+        os.makedirs(os.path.dirname(dst.manifest_path()), exist_ok=True)
+        shutil.copyfile(src.manifest_path(), dst.manifest_path())
+        self._send(200, raw=b"")
+
+    def api_delete(self):
+        req = self._body()
+        raw = req.get("model") or req.get("name")
+        name = ModelName(raw or "")
+        m = read_manifest(name)
+        if not m:
+            raise ApiError(404, "model '%s' not found" % raw)
+        MGR.unload(raw)
+        os.remove(name.manifest_path())
+        d = os.path.dirname(name.manifest_path())
+        for _ in range(3):
+            try:
+                os.rmdir(d)
+                d = os.path.dirname(d)
+            except OSError:
+                break
+        used = set()
+        for _, other in list_models():
+            used.update(l["digest"] for l in other.get("layers", []))
+            used.add(other.get("config", {}).get("digest"))
+        for l in m.get("layers", []) + [m.get("config", {})]:
+            dg = l.get("digest")
+            if dg and dg not in used:
+                try:
+                    os.remove(blob_path(dg))
+                except OSError:
+                    pass
+        self._send(200, raw=b"")
+
+    def api_create(self):
+        req = self._body()
+        raw = req.get("model") or req.get("name")
+        if not raw:
+            raise ApiError(400, "model is required")
+        stream = req.get("stream", True)
+        events = []
+        try:
+            create_model(raw, req, events.append)
+        except (PullError, ApiError, KeyError, ValueError) as e:
+            msg = e.msg if isinstance(e, ApiError) else (str(e.args[0]) if isinstance(e, KeyError) and e.args else str(e))
+            if stream:
+                self._start_stream()
+                for ev in events:
+                    self._chunk(ev)
+                self._chunk({"error": msg})
+                return self._end_stream()
+            raise ApiError(400, msg)
+        if stream:
+            self._start_stream()
+            for ev in events:
+                self._chunk(ev)
+            self._end_stream()
+        else:
+            self._send(200, {"status": "success"})
+
+    # -- OpenAI compatible
+    def v1_models(self):
+        data = [{"id": n.short(), "object": "model", "created": int(m["_mtime"]), "owned_by": "library"} for n, m in list_models()]
+        self._send(200, {"object": "list", "data": data})
+
+    def v1_model(self, mid):
+        mid = urllib.parse.unquote(mid)
+        name = ModelName(mid)
+        m = read_manifest(name)
+        if not m:
+            raise ApiError(404, "model '%s' not found" % mid)
+        self._send(200, {"id": name.short(), "object": "model", "created": int(m["_mtime"]), "owned_by": "library"})
+
+    def v1_proxy(self, path):
+        req = self._body()
+        raw = self._model_req(req)
+        name, m, _ = MGR.resolve(raw)
+        stream = bool(req.get("stream"))
+        has_img = any(isinstance(x.get("content"), list) and any(p.get("type") == "image_url" for p in x["content"]) for x in req.get("messages", []) if isinstance(x, dict))
+        e = MGR.acquire(raw, None, has_img, None)
+        try:
+            body = dict(req)
+            body["cache_prompt"] = True
+            for k, v in default_options(m).items():
+                if k in SAMPLING_MAP and SAMPLING_MAP[k] and k not in body:
+                    body[SAMPLING_MAP[k]] = v
+            if path == "/v1/chat/completions":
+                msgs = body.get("messages", [])
+                sysm = layer_text(m, "system")
+                if sysm and not any(x.get("role") == "system" for x in msgs):
+                    body["messages"] = [{"role": "system", "content": sysm}] + msgs
+            if stream:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                with upstream_json(e.url(path), body) as r:
+                    for line in r:
+                        self._chunk(line)
+                self._end_stream()
+            else:
+                with upstream_json(e.url(path), body) as r:
+                    data = r.read()
+                self._send(200, raw=data)
+        finally:
+            MGR.release(e)
+
+
+class ApiError(Exception):
+    def __init__(self, code, msg):
+        super().__init__(msg)
+        self.code, self.msg = code, msg
+
+
+class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 64
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# create (Modelfile)
+# ----------------------------------------------------------------------------------------------------------------------
+def parse_modelfile(text):
+    """Return dict(from, params{}, system, template, license, messages[], adapters[])."""
+    out = {"from": None, "params": {}, "system": None, "template": None, "license": None, "messages": [], "adapters": []}
+    i, lines = 0, text.splitlines()
+    while i < len(lines):
+        line = lines[i].strip()
+        i += 1
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        cmd, arg = parts[0].upper(), (parts[1] if len(parts) > 1 else "")
+        if arg.startswith('"""'):
+            body = arg[3:]
+            if body.endswith('"""') and len(body) >= 3:
+                arg = body[:-3]
+            else:
+                buf = [body]
+                while i < len(lines):
+                    ln = lines[i]
+                    i += 1
+                    if ln.rstrip().endswith('"""'):
+                        buf.append(ln.rstrip()[:-3])
+                        break
+                    buf.append(ln)
+                arg = "\n".join(buf)
+        elif len(arg) >= 2 and arg[0] == arg[-1] == '"':
+            arg = arg[1:-1]
+        if cmd == "FROM":
+            out["from"] = arg.strip()
+        elif cmd == "PARAMETER":
+            k, _, v = arg.partition(" ")
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] == '"':
+                v = v[1:-1]
+            try:
+                val = int(v)
+            except ValueError:
+                try:
+                    val = float(v)
+                except ValueError:
+                    val = v
+            if k == "stop":
+                out["params"].setdefault("stop", []).append(val)
+            else:
+                out["params"][k] = val
+        elif cmd == "SYSTEM":
+            out["system"] = arg
+        elif cmd == "TEMPLATE":
+            out["template"] = arg
+        elif cmd == "LICENSE":
+            out["license"] = arg
+        elif cmd == "MESSAGE":
+            role, _, content = arg.partition(" ")
+            out["messages"].append({"role": role, "content": content.strip()})
+        elif cmd == "ADAPTER":
+            out["adapters"].append(arg.strip())
+        else:
+            raise ValueError("unknown Modelfile command: %s" % cmd)
+    if not out["from"]:
+        raise ValueError("no FROM line in Modelfile")
+    return out
+
+
+def _put_blob(data=None, src_file=None):
+    h = hashlib.sha256()
+    if src_file:
+        with open(src_file, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 22), b""):
+                h.update(chunk)
+        size = os.path.getsize(src_file)
+    else:
+        h.update(data)
+        size = len(data)
+    digest = "sha256:" + h.hexdigest()
+    dst = blob_path(digest)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if not os.path.isfile(dst):
+        if src_file:
+            try:
+                os.link(src_file, dst)
+            except OSError:
+                shutil.copyfile(src_file, dst)
+        else:
+            with open(dst, "wb") as f:
+                f.write(data)
+    return {"digest": digest, "size": size}
+
+
+def create_model(raw, req, emit):
+    name = ModelName(raw)
+    spec = None
+    if req.get("modelfile"):
+        spec = parse_modelfile(req["modelfile"])
+    base_name = (spec or {}).get("from") or req.get("from")
+    if not base_name:
+        raise ValueError("'from' is required")
+    spec = spec or {"params": {}, "system": None, "template": None, "license": None, "messages": [], "adapters": []}
+    for k in ("system", "template", "license"):
+        if req.get(k) is not None:
+            spec[k] = req[k]
+    spec["params"].update(req.get("parameters") or {})
+    if req.get("messages"):
+        spec["messages"] = req["messages"]
+    layers = []
+    config = {"model_format": "gguf", "model_family": "", "model_families": [], "model_type": "", "file_type": "", "renderer": "", "parser": ""}
+    emit({"status": "reading model metadata"})
+    if os.path.isfile(os.path.expanduser(base_name)):
+        gp = os.path.realpath(os.path.expanduser(base_name))
+        meta = read_gguf_meta(gp)
+        emit({"status": "creating new layer sha256"})
+        info = _put_blob(src_file=gp)
+        layers.append(dict(info, mediaType="application/vnd.ollama.image.model"))
+        arch = meta.get("general.architecture", "")
+        config.update(model_family=arch, model_families=[arch], model_type=human_params(meta, 0), file_type=FTYPE_NAMES.get(meta.get("general.file_type"), ""))
+    else:
+        bm = read_manifest(ModelName(base_name))
+        if not bm:
+            emit({"status": "pulling " + base_name})
+            pull_model(base_name, lambda d: None)
+            bm = read_manifest(ModelName(base_name))
+        config.update(model_config(bm))
+        for l in bm["layers"]:
+            if l["mediaType"].startswith("application/vnd.ollama.image.") and l["mediaType"].split(".")[-1] in ("model", "projector", "adapter", "template", "license", "system", "params", "messages"):
+                layers.append({"mediaType": l["mediaType"], "digest": l["digest"], "size": l["size"]})
+    def replace(kind, data):
+        nonlocal layers
+        layers = [l for l in layers if not l["mediaType"].endswith("." + kind)]
+        if data is not None:
+            layers.append(dict(_put_blob(data=data.encode() if isinstance(data, str) else data), mediaType="application/vnd.ollama.image." + kind))
+    if spec["system"] is not None:
+        emit({"status": "creating system layer"})
+        replace("system", spec["system"])
+    if spec["template"] is not None:
+        replace("template", spec["template"])
+    if spec["license"] is not None:
+        replace("license", spec["license"])
+    if spec["messages"]:
+        replace("messages", json.dumps(spec["messages"]))
+    for a in spec["adapters"]:
+        emit({"status": "creating adapter layer"})
+        info = _put_blob(src_file=os.path.expanduser(a))
+        layers.append(dict(info, mediaType="application/vnd.ollama.image.adapter"))
+    if spec["params"]:
+        old = {}
+        for l in layers:
+            if l["mediaType"].endswith(".params"):
+                try:
+                    with open(blob_path(l["digest"])) as f:
+                        old = json.load(f)
+                except Exception:
+                    pass
+        old.update(spec["params"])
+        replace("params", json.dumps(old))
+    emit({"status": "writing manifest"})
+    cfg = _put_blob(data=json.dumps(config).encode())
+    manifest = {"schemaVersion": 2, "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+                "config": dict(cfg, mediaType="application/vnd.docker.container.image.v1+json"), "layers": layers}
+    mp = name.manifest_path()
+    os.makedirs(os.path.dirname(mp), exist_ok=True)
+    with open(mp, "w") as f:
+        json.dump(manifest, f)
+    emit({"status": "success"})
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# CLI
+# ----------------------------------------------------------------------------------------------------------------------
+def base_url():
+    h, p = host_port()
+    return "http://%s:%d" % ("127.0.0.1" if h in ("0.0.0.0", "") else h, p)
+
+
+def api_call(method, path, payload=None, stream=False, timeout=None):
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(base_url() + path, data, {"Content-Type": "application/json"}, method=method)
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+def api_json(method, path, payload=None, timeout=30):
+    with api_call(method, path, payload, timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+def server_up():
+    try:
+        with urllib.request.urlopen(base_url() + "/api/version", timeout=1):
+            return True
+    except Exception:
+        return False
+
+
+def ensure_server():
+    if server_up():
+        return
+    os.makedirs(os.path.join(CACHE_DIR, "logs"), exist_ok=True)
+    log = open(os.path.join(CACHE_DIR, "logs", "server.log"), "ab")
+    subprocess.Popen([sys.executable, os.path.realpath(__file__), "serve"], stdout=log, stderr=log, start_new_session=True)
+    for _ in range(100):
+        if server_up():
+            return
+        time.sleep(0.1)
+    die("could not start the allmice server (see %s)" % log.name)
+
+
+def die(msg, code=1):
+    sys.stderr.write("Error: %s\n" % msg)
+    sys.exit(code)
+
+
+def iter_ndjson(resp):
+    for raw in resp:
+        raw = raw.strip()
+        if raw:
+            yield json.loads(raw)
+
+
+def fmt_size(n):
+    for unit, div in (("GB", 1e9), ("MB", 1e6), ("KB", 1e3)):
+        if n >= div:
+            return "%.1f %s" % (n / div, unit) if n / div < 100 else "%d %s" % (n / div, unit)
+    return "%d B" % n
+
+
+def fmt_ago(ts):
+    s = max(0, time.time() - ts)
+    for div, unit in ((86400 * 365, "year"), (86400 * 30, "month"), (86400 * 7, "week"), (86400, "day"), (3600, "hour"), (60, "minute")):
+        if s >= div:
+            n = int(s // div)
+            return "%d %s%s ago" % (n, unit, "" if n == 1 else "s")
+    return "seconds ago"
+
+
+def table(rows):
+    widths = [max(len(str(r[i])) for r in rows) for i in range(len(rows[0]))]
+    for r in rows:
+        print("  ".join(str(c).ljust(w) for c, w in zip(r, widths)).rstrip())
+
+
+def progress_printer():
+    state = {"last": None}
+
+    def emit(ev):
+        if "error" in ev:
+            die(ev["error"])
+        st = ev.get("status", "")
+        if ev.get("total"):
+            pct = 100.0 * ev["completed"] / ev["total"]
+            sys.stderr.write("\r%-24s %5.1f%% %s/%s   " % (st, pct, fmt_size(ev["completed"]), fmt_size(ev["total"])))
+            state["last"] = st
+            if ev["completed"] >= ev["total"]:
+                sys.stderr.write("\n")
+        else:
+            if state["last"] is not None and not st.startswith("pulling"):
+                pass
+            sys.stderr.write("%s\n" % st)
+    return emit
+
+
+def cmd_pull(args):
+    if not args:
+        die("model name required")
+    ensure_server()
+    emit = progress_printer()
+    with api_call("POST", "/api/pull", {"model": args[0], "stream": True}) as r:
+        for ev in iter_ndjson(r):
+            emit(ev)
+
+
+def cmd_list(args):
+    ensure_server()
+    with api_call("GET", "/api/tags") as r:
+        models = json.load(r)["models"]
+    rows = [("NAME", "ID", "SIZE", "MODIFIED")]
+    for m in models:
+        ts = datetime.datetime.fromisoformat(m["modified_at"].replace("Z", "+00:00")).timestamp()
+        rows.append((m["name"], m["digest"][:12], fmt_size(m["size"]), fmt_ago(ts)))
+    table(rows)
+
+
+def cmd_ps(args):
+    ensure_server()
+    with api_call("GET", "/api/ps") as r:
+        models = json.load(r)["models"]
+    rows = [("NAME", "SIZE", "PROCESSOR", "CONTEXT", "UNTIL")]
+    for m in models:
+        until = "Forever" if m["expires_at"].startswith("0001") else "in %d seconds" % max(0, datetime.datetime.fromisoformat(m["expires_at"].replace("Z", "+00:00")).timestamp() - time.time())
+        rows.append((m["name"], fmt_size(m["size"]), "100% CPU", m.get("context_length", ""), until))
+    table(rows)
+
+
+def cmd_stop(args):
+    if not args:
+        die("model name required")
+    ensure_server()
+    api_call("POST", "/api/generate", {"model": args[0], "keep_alive": 0}).read()
+
+
+def cmd_rm(args):
+    if not args:
+        die("model name required")
+    ensure_server()
+    for a in args:
+        try:
+            api_call("DELETE", "/api/delete", {"model": a}).read()
+            print("deleted '%s'" % a)
+        except urllib.error.HTTPError as e:
+            die(json.loads(e.read()).get("error", "failed"))
+
+
+def cmd_cp(args):
+    if len(args) != 2:
+        die("usage: allmice cp SOURCE DESTINATION")
+    ensure_server()
+    try:
+        api_call("POST", "/api/copy", {"source": args[0], "destination": args[1]}).read()
+        print("copied '%s' to '%s'" % tuple(args))
+    except urllib.error.HTTPError as e:
+        die(json.loads(e.read()).get("error", "failed"))
+
+
+def cmd_show(args):
+    flags = [a for a in args if a.startswith("--")]
+    names = [a for a in args if not a.startswith("--")]
+    if not names:
+        die("model name required")
+    ensure_server()
+    try:
+        with api_call("POST", "/api/show", {"model": names[0]}) as r:
+            d = json.load(r)
+    except urllib.error.HTTPError as e:
+        die(json.loads(e.read()).get("error", "failed"))
+    if "--modelfile" in flags:
+        return print(d["modelfile"])
+    if "--template" in flags:
+        return print(d["template"])
+    if "--parameters" in flags:
+        return print(d["parameters"])
+    if "--license" in flags:
+        return print(d["license"])
+    if "--system" in flags:
+        return print(d.get("system", ""))
+    det = d["details"]
+    print("  Model")
+    for k, v in (("architecture", d["model_info"].get("general.architecture", "")), ("parameters", det["parameter_size"]),
+                 ("context length", next((v for k, v in d["model_info"].items() if k.endswith("context_length")), "")),
+                 ("embedding length", next((v for k, v in d["model_info"].items() if k.endswith("embedding_length")), "")),
+                 ("quantization", det["quantization_level"])):
+        print("    %-18s%s" % (k, v))
+    print("\n  Capabilities")
+    for c in d["capabilities"]:
+        print("    " + c)
+    if d["parameters"]:
+        print("\n  Parameters")
+        for ln in d["parameters"].splitlines():
+            print("    " + ln)
+    if d.get("system"):
+        print("\n  System\n    " + d["system"].replace("\n", "\n    "))
+    if d["license"]:
+        print("\n  License\n    " + d["license"].strip().splitlines()[0])
+
+
+def cmd_create(args):
+    name, path = None, "Modelfile"
+    i = 0
+    while i < len(args):
+        if args[i] in ("-f", "--file"):
+            path = args[i + 1]
+            i += 2
+        elif args[i].startswith("-"):
+            i += 1
+        else:
+            name = args[i]
+            i += 1
+    if not name:
+        die("model name required")
+    if not os.path.isfile(path):
+        die("Modelfile not found: %s" % path)
+    ensure_server()
+    spec_text = open(path).read()
+    # relative FROM paths resolve against the Modelfile directory
+    spec_text = re.sub(r"(?im)^(FROM\s+)(\.{1,2}/\S+)", lambda m: m.group(1) + os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(path)), m.group(2))), spec_text)
+    emit = progress_printer()
+    with api_call("POST", "/api/create", {"model": name, "modelfile": spec_text, "stream": True}) as r:
+        for ev in iter_ndjson(r):
+            emit(ev)
+
+
+def cmd_serve(args):
+    global MGR
+    MGR = Manager()
+    host, port = host_port()
+    if not find_engine():
+        sys.stderr.write("warning: llmice-server not found (set ALLMICE_ENGINE or build llmice.cpp)\n")
+    try:
+        srv = Server((host, port), Handler)
+    except OSError as e:
+        die("cannot listen on %s:%d: %s" % (host, port, e))
+    sys.stderr.write("allmice %s listening on %s:%d (models: %s)\n" % (VERSION, host, port, MODELS_DIR))
+    signal.signal(signal.SIGTERM, lambda *a: (MGR.stop_all(), os._exit(0)))
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        MGR.stop_all()
+
+
+def stream_chat(model, messages, options, think=None, keep_alive=None):
+    """Print a streamed reply, return the assistant message."""
+    payload = {"model": model, "messages": messages, "stream": True}
+    if options:
+        payload["options"] = options
+    if think is not None:
+        payload["think"] = think
+    if keep_alive is not None:
+        payload["keep_alive"] = keep_alive
+    content, thinking, in_think, final = "", "", False, {}
+    with api_call("POST", "/api/chat", payload) as r:
+        for ev in iter_ndjson(r):
+            if "error" in ev:
+                die(ev["error"])
+            msg = ev.get("message") or {}
+            if msg.get("thinking"):
+                if not in_think:
+                    sys.stdout.write("\x1b[90mThinking...\n")
+                    in_think = True
+                sys.stdout.write(msg["thinking"])
+                thinking += msg["thinking"]
+            if msg.get("content"):
+                if in_think:
+                    sys.stdout.write("\n...done thinking.\x1b[0m\n\n")
+                    in_think = False
+                sys.stdout.write(msg["content"])
+                content += msg["content"]
+            sys.stdout.flush()
+            if ev.get("done"):
+                final = ev
+    if in_think:
+        sys.stdout.write("\x1b[0m")
+    sys.stdout.write("\n")
+    return content, final
+
+
+def cmd_run(args):
+    verbose, think, keep, positional = False, None, None, []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--verbose":
+            verbose = True
+        elif a.startswith("--think"):
+            think = False if a == "--think=false" else True
+        elif a == "--keepalive":
+            keep = args[i + 1]
+            i += 1
+        elif a == "--nowordwrap" or a == "--format":
+            i += 1 if a == "--format" else 0
+        else:
+            positional.append(a)
+        i += 1
+    if not positional:
+        die("model name required")
+    model = positional[0]
+    prompt = " ".join(positional[1:])
+    ensure_server()
+    try:
+        with api_call("POST", "/api/show", {"model": model}) as r:
+            info = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            sys.stderr.write("model '%s' not found locally, pulling...\n" % model)
+            cmd_pull([model])
+            with api_call("POST", "/api/show", {"model": model}) as r:
+                info = json.loads(r.read())
+        else:
+            die(json.loads(e.read()).get("error", "failed"))
+    options, messages, sys_prompt = {}, [], None
+    if not sys.stdin.isatty() and not prompt:
+        prompt = sys.stdin.read().strip()
+    if prompt:
+        messages.append({"role": "user", "content": prompt})
+        _, fin = stream_chat(model, messages, options, think, keep)
+        if verbose:
+            print_stats(fin)
+        return
+    d = info.get("details", {})
+    disk = 0
+    try:
+        for e in api_json("GET", "/api/tags").get("models", []):
+            if e.get("name") == model or e.get("model") == model:
+                disk = e.get("size", 0)
+    except Exception:
+        pass
+    print("Loading... %s" % " · ".join(x for x in (model, d.get("parameter_size") and d["parameter_size"] + " params",
+                                                   d.get("quantization_level"), disk and fmt_bytes(disk) + " on disk") if x), flush=True)
+    t0 = time.time()
+    with api_call("POST", "/api/generate", dict({"model": model}, **({"keep_alive": keep} if keep else {}), ), timeout=900) as r:
+        loaded = json.loads(r.read())
+    live = next((m for m in api_json("GET", "/api/ps").get("models", []) if m.get("name") == model), {})
+    parts = []
+    parts.append("%.1f s" % (loaded.get("load_duration", 0) / 1e9) if loaded.get("load_duration") else "already in memory")
+    if live.get("rss"):
+        parts.append("%s in RAM" % fmt_bytes(live["rss"]))
+    if live.get("threads"):
+        parts.append("%d decode + %d prompt threads" % (live["threads"], live.get("threads_batch", live["threads"])))
+    if live.get("context_length"):
+        parts.append("context %d" % live["context_length"])
+    print("Loaded! %s" % " · ".join(parts))
+    print("\nChat with this model! '/exit' to exit and offload the model, '/help' to list more commands.\n")
+    try:
+        import readline  # noqa: F401
+    except ImportError:
+        pass
+    def wake_hint():
+        try:
+            api_json("POST", "/api/wake", {"model": model}, timeout=10)
+        except Exception:
+            pass
+
+    if not live.get("idle_drop"):
+        wake_hint = None  # nothing is ever paged out, so there is nothing to wake
+    sess = {"replies": 0, "tokens": 0, "gen_ns": 0, "prompt_tokens": 0, "prompt_ns": 0, "t0": time.time()}
+    while True:
+        try:
+            line = read_line(">> ", wake_hint)
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith('"""'):
+            buf = [line[3:]]
+            while True:
+                try:
+                    ln = input("... ")
+                except EOFError:
+                    break
+                if ln.rstrip().endswith('"""'):
+                    buf.append(ln.rstrip()[:-3])
+                    break
+                buf.append(ln)
+            line = "\n".join(buf).strip()
+        if line.startswith("/"):
+            parts = line.split()
+            cmd = parts[0]
+            if cmd in ("/bye", "/exit", "'/exit", "'/exit'"):
+                break
+            elif cmd == "/clear":
+                messages = []
+                print("Cleared session context")
+            elif cmd == "/set" and len(parts) >= 3 and parts[1] == "parameter":
+                try:
+                    options[parts[2]] = json.loads(parts[3])
+                except Exception:
+                    options[parts[2]] = parts[3]
+                print("Set parameter '%s' to '%s'" % (parts[2], parts[3]))
+            elif cmd == "/set" and len(parts) >= 2 and parts[1] == "system":
+                sys_prompt = line.split(None, 2)[2]
+                messages = [m for m in messages if m["role"] != "system"]
+                messages.insert(0, {"role": "system", "content": sys_prompt})
+                print("Set system message.")
+            elif cmd == "/set" and len(parts) >= 2 and parts[1] in ("verbose", "quiet"):
+                verbose = parts[1] == "verbose"
+            elif cmd == "/show":
+                cmd_show([model] + parts[1:])
+            elif cmd == "/?" or cmd == "/help":
+                print("Available Commands:\n  /set parameter NAME VALUE  Set a parameter\n  /set system TEXT           Set the system message\n  /set verbose|quiet         Toggle per-reply stats\n  /stats                     Show session speed and memory\n  /show [--modelfile|--parameters|--system|--template|--license]\n  /clear                     Clear session context\n  /exit                      Offload the model and exit\n  \"\"\"                        Begin/end multi-line input")
+            elif cmd == "/stats":
+                live = next((m for m in api_json("GET", "/api/ps").get("models", []) if m.get("name") == model), {})
+                print(session_line(sess, live))
+            else:
+                print("Unknown command '%s'. Type /? for help" % cmd)
+            continue
+        messages.append({"role": "user", "content": line})
+        print()
+        content, fin = stream_chat(model, messages, options, think, keep)
+        messages.append({"role": "assistant", "content": content})
+        sess["replies"] += 1
+        sess["tokens"] += fin.get("eval_count", 0)
+        sess["gen_ns"] += fin.get("eval_duration", 0)
+        sess["prompt_tokens"] += fin.get("prompt_eval_count", 0)
+        sess["prompt_ns"] += fin.get("prompt_eval_duration", 0)
+        if verbose:
+            print_stats(fin)
+        print()
+    live = {}
+    try:
+        live = next((m for m in api_json("GET", "/api/ps").get("models", []) if m.get("name") == model), {})
+    except Exception:
+        pass
+    print("\nOffloading... %s" % (session_line(sess, live) if sess["replies"] else "nothing generated this session"), flush=True)
+    try:
+        with api_call("POST", "/api/generate", {"model": model, "keep_alive": 0}, timeout=60) as r:
+            r.read()
+        print("Goodbye!")
+    except Exception as ex:
+        print("Goodbye! (could not confirm offload: %s)" % ex)
+
+
+def read_line(prompt, on_first_key=None):
+    """input(prompt), but calls on_first_key() in a thread the moment the first key is pressed. Used to start reading
+    paged-out weights back while the user is still typing. Falls back to plain input() when not on a terminal."""
+    if on_first_key is None or not sys.stdin.isatty():
+        return input(prompt)
+    try:
+        import termios
+        import tty
+        import select
+        import readline
+    except ImportError:
+        return input(prompt)
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+    try:
+        tty.setcbreak(fd)
+        first = os.read(fd, 1)
+        if first and first[0] >= 0xC0:  # UTF-8 lead byte: read the rest of the character
+            first += os.read(fd, 1 if first[0] < 0xE0 else 2 if first[0] < 0xF0 else 3)
+        elif first and first[0] == 0x1B:  # escape sequence (arrow keys etc.): drop it
+            while select.select([fd], [], [], 0.05)[0]:
+                os.read(fd, 16)
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    if not first:
+        raise EOFError
+    threading.Thread(target=on_first_key, daemon=True).start()
+    ch = first[0]
+    if ch == 3:
+        sys.stdout.write("\n")
+        raise KeyboardInterrupt
+    if ch == 4:
+        raise EOFError
+    if ch in (10, 13):
+        sys.stdout.write("\n")
+        return ""
+    text = first.decode("utf-8", "ignore") if ch >= 32 and ch != 0x7F else ""
+    sys.stdout.write("\r")
+    readline.set_startup_hook(lambda: readline.insert_text(text))
+    try:
+        return input(prompt)
+    finally:
+        readline.set_startup_hook(None)
+
+
+def fmt_bytes(n):
+    for unit, div in (("GB", 1e9), ("MB", 1e6)):
+        if n >= div:
+            return "%.1f %s" % (n / div, unit)
+    return "%d B" % n
+
+
+def session_line(sess, live):
+    bits = ["%d %s" % (sess["replies"], "reply" if sess["replies"] == 1 else "replies")]
+    if sess["tokens"] and sess["gen_ns"]:
+        bits.append("%d tokens at %.2f tokens/s" % (sess["tokens"], sess["tokens"] / (sess["gen_ns"] / 1e9)))
+    if sess["prompt_tokens"] and sess["prompt_ns"]:
+        bits.append("prompt %.1f tokens/s" % (sess["prompt_tokens"] / (sess["prompt_ns"] / 1e9)))
+    bits.append("%.0f s session" % (time.time() - sess["t0"]))
+    if live.get("rss"):
+        bits.append("freeing %s" % fmt_bytes(live["rss"]))
+    return " · ".join(bits)
+
+
+def print_stats(fin):
+    def ns(x):
+        return "%.3fs" % (x / 1e9)
+
+    def rate(c, d):
+        return "%.2f tokens/s" % (c / (d / 1e9)) if d else "n/a"
+    print("\ntotal duration:       %s" % ns(fin.get("total_duration", 0)))
+    print("load duration:        %s" % ns(fin.get("load_duration", 0)))
+    print("prompt eval count:    %d token(s)" % fin.get("prompt_eval_count", 0))
+    print("prompt eval duration: %s" % ns(fin.get("prompt_eval_duration", 0)))
+    print("prompt eval rate:     %s" % rate(fin.get("prompt_eval_count", 0), fin.get("prompt_eval_duration", 0)))
+    print("eval count:           %d token(s)" % fin.get("eval_count", 0))
+    print("eval duration:        %s" % ns(fin.get("eval_duration", 0)))
+    print("eval rate:            %s" % rate(fin.get("eval_count", 0), fin.get("eval_duration", 0)))
+
+
+USAGE = """Usage:
+  allmice [flags]
+  allmice [command]
+
+Available Commands:
+  serve       Start allmice
+  create      Create a model from a Modelfile
+  show        Show information for a model
+  run         Run a model
+  stop        Stop a running model
+  pull        Pull a model from a registry
+  push        Push a model to a registry (not supported)
+  list        List models
+  ps          List running models
+  cp          Copy a model
+  rm          Remove a model
+
+Flags:
+  -h, --help      help for allmice
+  -v, --version   Show version information
+"""
+
+
+def main():
+    argv = sys.argv[1:]
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(USAGE)
+        return
+    if argv[0] in ("-v", "--version", "version"):
+        print("allmice version is %s" % VERSION)
+        return
+    cmds = {"serve": cmd_serve, "start": cmd_serve, "pull": cmd_pull, "list": cmd_list, "ls": cmd_list, "ps": cmd_ps, "stop": cmd_stop,
+            "rm": cmd_rm, "cp": cmd_cp, "show": cmd_show, "create": cmd_create, "run": cmd_run,
+            "push": lambda a: die("push is not supported by allmice")}
+    fn = cmds.get(argv[0])
+    if not fn:
+        die("unknown command %r\n\n%s" % (argv[0], USAGE))
+    try:
+        fn(argv[1:])
+    except urllib.error.URLError as e:
+        die("could not reach the allmice server: %s" % e.reason)
+    except BrokenPipeError:
+        pass
+
+
+if __name__ == "__main__":
+    main()

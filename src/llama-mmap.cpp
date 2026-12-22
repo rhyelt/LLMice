@@ -1,5 +1,9 @@
 #include "llama-mmap.h"
 
+#include <atomic>
+#include <memory>
+#include <thread>
+
 #include "llama-impl.h"
 
 #include "ggml.h"
@@ -706,6 +710,8 @@ static llama_mmap::ranges ranges_complement(llama_mmap::ranges ranges, size_t li
 struct llama_mmap::impl {
 #ifdef _POSIX_MAPPED_FILES
     std::vector<std::pair<size_t, size_t>> mapped_fragments;
+    std::vector<std::pair<size_t, size_t>> lazy_ranges_kept; // llmice: row-gathered ranges, never read ahead
+    int fd_dup = -1;                                         // llmice: lets drop() clear leftover page cache
 
     impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges) {
         size = file->size();
@@ -754,6 +760,82 @@ struct llama_mmap::impl {
         }
 
         mapped_fragments.emplace_back(0, file->size());
+        lazy_ranges_kept = lazy_ranges;
+#ifdef __linux__
+        fd_dup = dup(fd);
+#endif
+    }
+
+    // llmice: push the weights out of RAM. MADV_PAGEOUT only reclaims: clean file pages are dropped and nothing is
+    // written to disk, so it is safe even for a page the process had modified. The next access refaults from the file.
+    size_t drop() {
+        size_t n = 0;
+        epoch->fetch_add(1); // cancels a running background read-back
+#ifdef __linux__
+#ifndef MADV_PAGEOUT
+#define MADV_PAGEOUT 21
+#endif
+        for (const auto & frag : mapped_fragments) {
+            if (madvise((char *) addr + frag.first, frag.second - frag.first, MADV_PAGEOUT) == 0) {
+                n += frag.second - frag.first;
+            }
+        }
+        if (fd_dup >= 0) {
+            posix_fadvise(fd_dup, 0, 0, POSIX_FADV_DONTNEED); // drop pages that were cached but no longer mapped
+        }
+#endif
+        return n;
+    }
+
+    // llmice: read everything except the lazy ranges back into the page cache, in file order, from a background thread.
+    // One posix_fadvise(WILLNEED) call is capped by the kernel at a small readahead window (a bigger range is mostly
+    // ignored), so the range is walked in 2 MiB steps; on SATA this reaches the drive's ~400 MB/s sequential rate
+    // (about 3x the random-fault rate). It stops early if drop() runs again. The mapping itself is never touched.
+    std::shared_ptr<std::atomic<bool>> waking = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<std::atomic<int>>  epoch  = std::make_shared<std::atomic<int>>(0);
+
+    void wake() {
+#ifdef __linux__
+        if (fd_dup < 0) {
+            return;
+        }
+        bool expected = false;
+        if (!waking->compare_exchange_strong(expected, true)) {
+            return; // a read-back is already running
+        }
+        const int fd2 = dup(fd_dup);
+        if (fd2 < 0) {
+            *waking = false;
+            return;
+        }
+        std::vector<std::pair<size_t, size_t>> todo;
+        for (const auto & frag : mapped_fragments) {
+            for (const auto & r : ranges_complement(lazy_ranges_kept, size)) {
+                const size_t beg = std::max(r.first, frag.first);
+                const size_t end = std::min(r.second, frag.second);
+                if (beg < end) {
+                    todo.emplace_back(beg, end);
+                }
+            }
+        }
+        auto waking_l = waking;
+        auto epoch_l  = epoch;
+        const int my_epoch = epoch->load();
+        std::thread([fd2, todo = std::move(todo), waking_l, epoch_l, my_epoch]() {
+            constexpr size_t step = 2u * 1024 * 1024;
+            for (const auto & r : todo) {
+                for (size_t off = r.first; off < r.second; off += step) {
+                    if (epoch_l->load() != my_epoch) {
+                        goto done;
+                    }
+                    posix_fadvise(fd2, off, std::min(step, r.second - off), POSIX_FADV_WILLNEED);
+                }
+            }
+done:
+            close(fd2);
+            *waking_l = false;
+        }).detach();
+#endif
     }
 
     static void align_range(size_t * first, size_t * last, size_t page_size) {
@@ -809,6 +891,9 @@ struct llama_mmap::impl {
             if (munmap((char *) addr + frag.first, frag.second - frag.first)) {
                 LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
             }
+        }
+        if (fd_dup >= 0) {
+            close(fd_dup);
         }
     }
 #elif defined(_WIN32)
@@ -912,6 +997,14 @@ size_t llama_mmap::size() const { return pimpl->size; }
 void * llama_mmap::addr() const { return pimpl->addr; }
 
 void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
+
+#ifdef _POSIX_MAPPED_FILES
+size_t llama_mmap::drop() { return pimpl->drop(); }
+void   llama_mmap::wake() { pimpl->wake(); }
+#else
+size_t llama_mmap::drop() { return 0; }
+void   llama_mmap::wake() {}
+#endif
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
 const bool llama_mmap::SUPPORTED  = true;

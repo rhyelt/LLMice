@@ -280,7 +280,7 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
     }
 }
 
-void server_queue::start_loop(int64_t idle_sleep_ms) {
+void server_queue::start_loop(int64_t idle_sleep_ms, int64_t idle_drop_ms) {
     running = true;
     time_last_task = ggml_time_ms();
 
@@ -301,7 +301,16 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
         return (now - time_last_task) >= idle_sleep_ms;
     };
 
+    bool weights_dropped = false;
+
     while (true) {
+        if (weights_dropped) {
+            // a task arrived: start reading the weights back before the task needs them
+            weights_dropped = false;
+            if (callback_idle_drop) {
+                callback_idle_drop(false);
+            }
+        }
         QUE_DBG("%s", "processing new tasks\n");
         if (process_new_tasks(false)) {
             break; // terminate
@@ -355,6 +364,17 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                 condition_tasks.notify_all(); // notify wait_until_no_sleep()
                 break; // process new tasks
             } else {
+                if (idle_drop_ms >= 0 && callback_idle_drop && !weights_dropped && n_inflight == 0 &&
+                        (ggml_time_ms() - time_last_task) >= idle_drop_ms) {
+                    QUE_INF("idle for %lld ms, paging the weights out of RAM\n", (long long) idle_drop_ms);
+                    weights_dropped = true;
+                    lock.unlock();
+                    callback_idle_drop(true);
+                    lock.lock();
+                    if (!running || !queue_tasks.empty()) {
+                        break;
+                    }
+                }
                 // wait for new tasks or timeout for checking sleeping condition
                 bool res = condition_tasks.wait_for(lock, max_wait_time, [&]{
                     return (!queue_tasks.empty() || !running);

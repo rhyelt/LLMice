@@ -201,6 +201,7 @@ typedef void * thread_ret_t;
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <sys/mman.h>
 
 #endif
 
@@ -1690,6 +1691,91 @@ static void ggml_compute_forward_mul_mat_id_scale(
     }
 }
 
+#if defined(__linux__)
+// llmice: expert idle eviction. LLMICE_EXPERT_IDLE_S=N pages an expert's weights out of RAM when the router has not
+// selected it for N seconds (0.01 allowed for tests). MADV_PAGEOUT only reclaims: clean file pages are dropped, nothing
+// is written, so the next selection simply refaults the slice (the prefetch hook above makes that one parallel read).
+#define LLMICE_EXP_MAX_TENSORS 1024
+static struct {
+    const void * data;
+    int64_t      n_as;
+    int64_t    * last; // per expert: 0 = never used, -1 = paged out, else CLOCK_MONOTONIC ns of the last use
+    size_t       stride;
+} llmice_exp[LLMICE_EXP_MAX_TENSORS];
+static int     llmice_exp_n;
+static int64_t llmice_exp_idle_ns = -2; // -2 = not read yet, -1 = disabled
+static int64_t llmice_exp_scan_ns;
+
+static int64_t llmice_exp_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t) ts.tv_sec * 1000000000ll + ts.tv_nsec;
+}
+
+// called by thread 0 from mul_mat_id with the per-expert row counts of this op
+static void llmice_exp_touch_and_scan(const void * data, int64_t n_as, size_t stride, const int64_t * counts) {
+    if (llmice_exp_idle_ns == -2) {
+        const char * e = getenv("LLMICE_EXPERT_IDLE_S");
+        const double sec = e ? atof(e) : 0.0;
+        llmice_exp_idle_ns = sec > 0.0 ? (int64_t) (sec * 1e9) : -1;
+    }
+    if (llmice_exp_idle_ns < 0) {
+        return;
+    }
+    const int64_t now = llmice_exp_now();
+    int idx = -1;
+    for (int i = 0; i < llmice_exp_n; i++) {
+        if (llmice_exp[i].data == data) { idx = i; break; }
+    }
+    if (idx >= 0 && (llmice_exp[idx].n_as != n_as || llmice_exp[idx].stride != stride)) {
+        // same address, different tensor (buffer freed and reused): forget the old entry and track the new shape
+        int64_t * last = (int64_t *) calloc((size_t) n_as, sizeof(int64_t));
+        if (!last) {
+            return;
+        }
+        free(llmice_exp[idx].last);
+        llmice_exp[idx].last = last; llmice_exp[idx].n_as = n_as; llmice_exp[idx].stride = stride;
+    }
+    if (idx < 0) {
+        if (llmice_exp_n >= LLMICE_EXP_MAX_TENSORS) {
+            return;
+        }
+        int64_t * last = (int64_t *) calloc((size_t) n_as, sizeof(int64_t));
+        if (!last) {
+            return;
+        }
+        idx = llmice_exp_n++;
+        llmice_exp[idx].data = data; llmice_exp[idx].n_as = n_as; llmice_exp[idx].last = last; llmice_exp[idx].stride = stride;
+    }
+    for (int64_t e = 0; e < n_as; e++) {
+        if (counts[e] > 0) {
+            llmice_exp[idx].last[e] = now;
+        }
+    }
+    // scan at most every min(1 s, idle/2)
+    const int64_t every = llmice_exp_idle_ns / 2 < 1000000000ll ? llmice_exp_idle_ns / 2 : 1000000000ll;
+    if (now - llmice_exp_scan_ns < every) {
+        return;
+    }
+    llmice_exp_scan_ns = now;
+    const uintptr_t pg = (uintptr_t) sysconf(_SC_PAGESIZE);
+    for (int i = 0; i < llmice_exp_n; i++) {
+        for (int64_t e = 0; e < llmice_exp[i].n_as; e++) {
+            const int64_t t = llmice_exp[i].last[e];
+            if (t > 0 && now - t >= llmice_exp_idle_ns) {
+                const uintptr_t beg = ((uintptr_t) llmice_exp[i].data + (uintptr_t) e*llmice_exp[i].stride) & ~(pg - 1);
+                const uintptr_t end = ((uintptr_t) llmice_exp[i].data + (uintptr_t) (e + 1)*llmice_exp[i].stride + pg - 1) & ~(pg - 1);
+#ifndef MADV_PAGEOUT
+#define MADV_PAGEOUT 21
+#endif
+                madvise((void *) beg, end - beg, MADV_PAGEOUT);
+                llmice_exp[i].last[e] = -1;
+            }
+        }
+    }
+}
+#endif
+
 static void ggml_compute_forward_mul_mat_id(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -1809,6 +1895,29 @@ static void ggml_compute_forward_mul_mat_id(
                 matrix_row_counts[i02] += 1;
             }
         }
+
+#if defined(__linux__)
+        // llmice: when the experts are mmap-backed and not resident, ask the kernel to read every selected expert
+        // slice at once (deep SSD queue) instead of letting the worker threads fault them in one page at a time.
+        // Harmless on resident or anonymous memory. LLMICE_MOE_PREFETCH=0 disables it.
+        static int llmice_moe_prefetch = -1;
+        if (llmice_moe_prefetch < 0) {
+            const char * e = getenv("LLMICE_MOE_PREFETCH");
+            llmice_moe_prefetch = (e && e[0] == '0') ? 0 : 1;
+        }
+        if (llmice_moe_prefetch) {
+            const uintptr_t pg = (uintptr_t) sysconf(_SC_PAGESIZE);
+            for (int64_t e = 0; e < n_as; ++e) {
+                if (matrix_row_counts[e] == 0) {
+                    continue;
+                }
+                const uintptr_t beg = ((uintptr_t) src0->data + (uintptr_t) e*nb02) & ~(pg - 1);
+                const uintptr_t end = ((uintptr_t) src0->data + (uintptr_t) (e + 1)*nb02 + pg - 1) & ~(pg - 1);
+                posix_madvise((void *) beg, end - beg, POSIX_MADV_WILLNEED);
+            }
+        }
+        llmice_exp_touch_and_scan(src0->data, n_as, (size_t) nb02, matrix_row_counts);
+#endif
     }
 
     // reset current_chunk
@@ -3255,6 +3364,62 @@ static int ggml_cpu_try_fuse_ops(
     return 0;
 }
 
+// llmice: LLMICE_PROFILE=1 prints, at exit, thread 0's compute time and barrier wait per op type.
+// Barrier wait is time spent waiting for the other threads (load imbalance + sync overhead).
+static int      llmice_prof_on = -1;
+static int64_t  llmice_prof_comp[GGML_OP_COUNT + 64];
+static int64_t  llmice_prof_wait[GGML_OP_COUNT + 64];
+static int64_t  llmice_prof_cnt [GGML_OP_COUNT + 64];
+static int64_t  llmice_prof_graphs;
+
+static int64_t llmice_prof_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t) ts.tv_sec * 1000000000ll + ts.tv_nsec;
+}
+
+// MUL_MAT detail keyed by weight type + shape: bytes read and time give GB/s per kind of matmul
+#define LLMICE_PROF_MM 48
+static struct { int type; int64_t ne0, ne1, ne2, cnt, ns, bytes; } llmice_prof_mm[LLMICE_PROF_MM];
+
+static void llmice_prof_mm_add(const struct ggml_tensor * node, int64_t ns) {
+    const struct ggml_tensor * w = node->src[0];
+    for (int i = 0; i < LLMICE_PROF_MM; i++) {
+        if (llmice_prof_mm[i].cnt == 0) { llmice_prof_mm[i].type = w->type; llmice_prof_mm[i].ne0 = w->ne[0]; llmice_prof_mm[i].ne1 = w->ne[1]; llmice_prof_mm[i].ne2 = node->src[1]->ne[1]; }
+        if (llmice_prof_mm[i].type == (int) w->type && llmice_prof_mm[i].ne0 == w->ne[0] && llmice_prof_mm[i].ne1 == w->ne[1] && llmice_prof_mm[i].ne2 == node->src[1]->ne[1]) {
+            llmice_prof_mm[i].cnt++; llmice_prof_mm[i].ns += ns; llmice_prof_mm[i].bytes += (int64_t) ggml_nbytes(w);
+            return;
+        }
+    }
+}
+
+static void llmice_prof_dump(void) {
+    int64_t tc = 0, tw = 0;
+    for (int i = 0; i < GGML_OP_COUNT + 64; i++) { tc += llmice_prof_comp[i]; tw += llmice_prof_wait[i]; }
+    fprintf(stderr, "\nLLMICE_PROFILE: %lld graphs, compute %.1f ms/graph, barrier wait %.1f ms/graph (%.1f%% of total)\n",
+            (long long) llmice_prof_graphs, tc/1e6/(llmice_prof_graphs?llmice_prof_graphs:1), tw/1e6/(llmice_prof_graphs?llmice_prof_graphs:1), 100.0*tw/(tc+tw+1));
+    for (int k = 0; k < LLMICE_PROF_MM; k++) {
+        int best = -1; int64_t bv = 0;
+        for (int i = 0; i < LLMICE_PROF_MM; i++) { if (llmice_prof_mm[i].ns > bv) { bv = llmice_prof_mm[i].ns; best = i; } }
+        if (best < 0 || k >= 8) break;
+        fprintf(stderr, "  MM %-7s [%5lld x %6lld] N=%-3lld n=%-6lld %6.2f ms/graph  %5.1f GB/s\n", ggml_type_name((enum ggml_type) llmice_prof_mm[best].type),
+                (long long) llmice_prof_mm[best].ne0, (long long) llmice_prof_mm[best].ne1, (long long) llmice_prof_mm[best].ne2, (long long) llmice_prof_mm[best].cnt,
+                llmice_prof_mm[best].ns/1e6/llmice_prof_graphs, (double) llmice_prof_mm[best].bytes/llmice_prof_mm[best].ns);
+        llmice_prof_mm[best].ns = 0;
+    }
+    for (int k = 0; k < 14; k++) {
+        int best = -1; int64_t bv = 0;
+        for (int i = 0; i < GGML_OP_COUNT + 64; i++) {
+            if (llmice_prof_comp[i] + llmice_prof_wait[i] > bv) { bv = llmice_prof_comp[i] + llmice_prof_wait[i]; best = i; }
+        }
+        if (best < 0) break;
+        fprintf(stderr, "  %-16s n=%-7lld compute %7.2f ms/graph  wait %7.2f ms/graph\n",
+                best < GGML_OP_COUNT ? ggml_op_name((enum ggml_op) best) : "FUSED", (long long) llmice_prof_cnt[best],
+                llmice_prof_comp[best]/1e6/llmice_prof_graphs, llmice_prof_wait[best]/1e6/llmice_prof_graphs);
+        llmice_prof_comp[best] = 0; llmice_prof_wait[best] = 0;
+    }
+}
+
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
     struct ggml_threadpool    * tp    = state->threadpool;
@@ -3297,12 +3462,19 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
         // Try fused ops, fall back to normal compute
+        if (llmice_prof_on < 0) {
+            llmice_prof_on = getenv("LLMICE_PROFILE") ? 1 : 0;
+            if (llmice_prof_on) { atexit(llmice_prof_dump); }
+        }
+        const int64_t t_prof0 = (llmice_prof_on && state->ith == 0) ? llmice_prof_now() : 0;
         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
+        const int prof_op = n_fused > 0 ? GGML_OP_COUNT : (int) node->op;
         if (n_fused > 0) {
             node_n += n_fused;
         } else {
             ggml_compute_forward(&params, node);
         }
+        const int64_t t_prof1 = t_prof0 ? llmice_prof_now() : 0;
 
         if (state->ith == 0 && cplan->abort_callback &&
                 cplan->abort_callback(cplan->abort_callback_data)) {
@@ -3313,7 +3485,15 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         if (node_n + 1 < cgraph->n_nodes) {
             ggml_barrier(state->threadpool);
         }
+        if (t_prof0) {
+            const int64_t t_prof2 = llmice_prof_now();
+            llmice_prof_comp[prof_op] += t_prof1 - t_prof0;
+            llmice_prof_wait[prof_op] += t_prof2 - t_prof1;
+            llmice_prof_cnt [prof_op] += 1;
+            if (prof_op == GGML_OP_MUL_MAT) { llmice_prof_mm_add(node, t_prof1 - t_prof0); }
+        }
     }
+    if (llmice_prof_on && state->ith == 0) { llmice_prof_graphs++; }
 
 #ifdef GGML_USE_OPENMP
     GGML_PRINT_DEBUG("thread #%d compute-done cplan %p\n", state->ith, (const void *)cplan);
