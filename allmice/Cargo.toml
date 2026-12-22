@@ -4,6 +4,7 @@ version = "0.2.0"
 edition = "2021"
 description = "Ollama-compatible CLI and daemon on top of llmice.cpp (llmice-server)"
 license = "MIT"
+authors = ["Rhyel"]
 
 [dependencies]
 serde_json = { version = "1", features = ["preserve_order"] }
