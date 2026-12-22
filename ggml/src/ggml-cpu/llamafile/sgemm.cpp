@@ -4420,6 +4420,132 @@ static inline void llmice_q4k_tile(int64_t k, const block_q4_K * A, int64_t lda,
             C[ldc * (j0 + c) + (i0 + r)] = hsum(facc[r][c]);
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Q4_1 / Q5_1 weights x Q8_1 activations (AVX2). These types store unsigned codes plus a per-block minimum, so the
+// block dot is d_a*d_b*sum(q*y) + m_a*s_b, with s_b = d_b*sum(y) precomputed in the Q8_1 block.
+// Without this, x86 fell back to one vec_dot per output element (about 40 GFLOPS on a 2-core laptop).
+// ---------------------------------------------------------------------------------------------------------------------
+static inline __m256i llmice_q1_codes(const block_q4_1 & b) {
+    const __m128i x  = _mm_loadu_si128((const __m128i *) b.qs);
+    const __m128i lo = _mm_and_si128(x, _mm_set1_epi8(0x0F));
+    const __m128i hi = _mm_and_si128(_mm_srli_epi16(x, 4), _mm_set1_epi8(0x0F));
+    return _mm256_set_m128i(hi, lo);
+}
+
+static inline __m256i llmice_q1_codes(const block_q5_1 & b) {
+    const __m128i x  = _mm_loadu_si128((const __m128i *) b.qs);
+    const __m128i lo = _mm_and_si128(x, _mm_set1_epi8(0x0F));
+    const __m128i hi = _mm_and_si128(_mm_srli_epi16(x, 4), _mm_set1_epi8(0x0F));
+    uint32_t qh;
+    memcpy(&qh, b.qh, sizeof(qh));
+    // element e takes bit e of qh as its 5th bit
+    const __m256i bytes = _mm256_shuffle_epi8(_mm256_set1_epi32((int32_t) qh),
+        _mm256_setr_epi8(0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1, 2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3));
+    const __m256i sel = _mm256_set1_epi64x((int64_t) 0x8040201008040201ULL);
+    const __m256i set = _mm256_cmpeq_epi8(_mm256_and_si256(bytes, sel), sel);
+    return _mm256_or_si256(_mm256_set_m128i(hi, lo), _mm256_and_si256(set, _mm256_set1_epi8(0x10)));
+}
+
+template <typename BA, int RM, int RN>
+static NOINLINE void llmice_q1_tile(int64_t k, const BA * A, int64_t lda, const block_q8_1 * B, int64_t ldb,
+                                    float * C, int64_t ldc, int64_t i0, int64_t j0) {
+    __m256 acc[RM][RN];
+    float  msum[RM][RN];
+    for (int r = 0; r < RM; r++) {
+        for (int c = 0; c < RN; c++) {
+            acc[r][c]  = _mm256_setzero_ps();
+            msum[r][c] = 0.0f;
+        }
+    }
+    const __m256i ones = _mm256_set1_epi16(1);
+    for (int64_t l = 0; l < k; l++) {
+        __m256i a[RM];
+        float   da[RM], ma[RM];
+        for (int r = 0; r < RM; r++) {
+            const BA & x = A[(i0 + r) * lda + l];
+            a[r]  = llmice_q1_codes(x);
+            da[r] = unhalf(x.d);
+            ma[r] = unhalf(x.m);
+        }
+        for (int c = 0; c < RN; c++) {
+            const block_q8_1 & y = B[(j0 + c) * ldb + l];
+            const __m256i b  = _mm256_loadu_si256((const __m256i *) y.qs);
+            const float   db = unhalf(y.d);
+            const float   sb = unhalf(y.s);
+            for (int r = 0; r < RM; r++) {
+                const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(a[r], b), ones);
+                acc[r][c]  = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(da[r] * db), acc[r][c]);
+                msum[r][c] += ma[r] * sb;
+            }
+        }
+    }
+    for (int r = 0; r < RM; r++) {
+        for (int c = 0; c < RN; c++) {
+            C[ldc * (j0 + c) + (i0 + r)] = hsum(acc[r][c]) + msum[r][c];
+        }
+    }
+}
+
+template <typename BA>
+class tinyBLAS_Q1_AVX2 {
+  public:
+    tinyBLAS_Q1_AVX2(int64_t k, const BA * A, int64_t lda, const block_q8_1 * B, int64_t ldb,
+                     float * C, int64_t ldc, int ith, int nth)
+        : k(k), A(A), lda(lda), B(B), ldb(ldb), C(C), ldc(ldc), ith(ith), nth(nth) {}
+
+    void matmul(int64_t m, int64_t n) {
+        const int64_t mt = (m + TM - 1) / TM;
+        const int64_t t0 = mt * ith / nth;
+        const int64_t t1 = mt * (ith + 1) / nth;
+        // keep the activation chunk in L2 while it is reused by every weight row tile
+        int64_t nc = (96 * 1024) / (k * (int64_t) sizeof(block_q8_1));
+        nc = std::max<int64_t>(TN, nc / TN * TN);
+        for (int64_t n0 = 0; n0 < n; n0 += nc) {
+            const int64_t n1 = std::min(n, n0 + nc);
+            for (int64_t t = t0; t < t1; t++) {
+                const int64_t i0 = t * TM;
+                const int64_t rm = std::min<int64_t>(TM, m - i0);
+                for (int64_t j0 = n0; j0 < n1;) {
+                    const int64_t rn = std::min<int64_t>(TN, n1 - j0);
+                    dispatch(rm, rn, i0, j0);
+                    j0 += rn;
+                }
+            }
+        }
+    }
+
+  private:
+    static constexpr int TM = 2; // 2x3 accumulators: more spills, 7x slower (measured)
+    static constexpr int TN = 3;
+
+    template <int RM, int RN> void run(int64_t i0, int64_t j0) {
+        llmice_q1_tile<BA, RM, RN>(k, A, lda, B, ldb, C, ldc, i0, j0);
+    }
+    template <int RM> void dispatch_n(int64_t rn, int64_t i0, int64_t j0) {
+        switch (rn) {
+            case 3: run<RM, 3>(i0, j0); break;
+            case 2: run<RM, 2>(i0, j0); break;
+            default: run<RM, 1>(i0, j0); break;
+        }
+    }
+    void dispatch(int64_t rm, int64_t rn, int64_t i0, int64_t j0) {
+        switch (rm) {
+            case 2: dispatch_n<2>(rn, i0, j0); break;
+            default: dispatch_n<1>(rn, i0, j0); break;
+        }
+    }
+
+    const int64_t k;
+    const BA * const A;
+    const int64_t lda;
+    const block_q8_1 * const B;
+    const int64_t ldb;
+    float * const C;
+    const int64_t ldc;
+    const int ith;
+    const int nth;
+};
+
 class tinyBLAS_Q4K_AVX2 {
   public:
     tinyBLAS_Q4K_AVX2(int64_t k, const block_q4_K * A, int64_t lda, const block_q8_K * B, int64_t ldb,
@@ -4869,6 +4995,14 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
             params->ith, params->nth};
         tb.matmul(m, n);
         return true;
+#elif defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+        tinyBLAS_Q1_AVX2<block_q4_1> tb{
+            k, (const block_q4_1 *)A, lda,
+            (const block_q8_1 *)B, ldb,
+            (float *)C, ldc,
+            params->ith, params->nth};
+        tb.matmul(m, n);
+        return true;
 #else
         return false;
 #endif
@@ -4883,6 +5017,14 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
             return false;
         }
         tinyBLAS_Q0_VXE<block_q5_1, block_q8_1> tb{
+            k, (const block_q5_1 *)A, lda,
+            (const block_q8_1 *)B, ldb,
+            (float *)C, ldc,
+            params->ith, params->nth};
+        tb.matmul(m, n);
+        return true;
+#elif defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+        tinyBLAS_Q1_AVX2<block_q5_1> tb{
             k, (const block_q5_1 *)A, lda,
             (const block_q8_1 *)B, ldb,
             (float *)C, ldc,

@@ -801,7 +801,46 @@ void ggml_vec_dot_q4_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     // Initialize accumulator with zeros
     __m256 acc = _mm256_setzero_ps();
 
-    // Main loop
+    // Second accumulator: two blocks per iteration break the loop-carried FMA chain (latency-bound at one block)
+    __m256 acc1 = _mm256_setzero_ps();
+    for (; ib + 1 < nb; ib += 2) {
+        {
+        const int ib0 = ib + 0;
+        /* Compute combined scale for the block */
+        const __m256 d = _mm256_set1_ps( GGML_CPU_FP16_TO_FP32(x[ib0].d) * GGML_CPU_FP16_TO_FP32(y[ib0].d) );
+
+        __m256i qx = bytes_from_nibbles_32(x[ib0].qs);
+
+        // Now we have a vector with bytes in [ 0 .. 15 ] interval. Offset them into [ -8 .. +7 ] interval.
+        const __m256i off = _mm256_set1_epi8( 8 );
+        qx = _mm256_sub_epi8( qx, off );
+
+        __m256i qy = _mm256_loadu_si256((const __m256i *)y[ib0].qs);
+
+        const __m256 q = mul_sum_i8_pairs_float(qx, qy);
+
+        /* Multiply q with scale and accumulate */
+        acc = _mm256_fmadd_ps( d, q, acc );
+        }
+        {
+        const int ib1 = ib + 1;
+        /* Compute combined scale for the block */
+        const __m256 d = _mm256_set1_ps( GGML_CPU_FP16_TO_FP32(x[ib1].d) * GGML_CPU_FP16_TO_FP32(y[ib1].d) );
+
+        __m256i qx = bytes_from_nibbles_32(x[ib1].qs);
+
+        // Now we have a vector with bytes in [ 0 .. 15 ] interval. Offset them into [ -8 .. +7 ] interval.
+        const __m256i off = _mm256_set1_epi8( 8 );
+        qx = _mm256_sub_epi8( qx, off );
+
+        __m256i qy = _mm256_loadu_si256((const __m256i *)y[ib1].qs);
+
+        const __m256 q = mul_sum_i8_pairs_float(qx, qy);
+
+        /* Multiply q with scale and accumulate */
+        acc1 = _mm256_fmadd_ps( d, q, acc1 );
+        }
+    }
     for (; ib < nb; ++ib) {
         /* Compute combined scale for the block */
         const __m256 d = _mm256_set1_ps( GGML_CPU_FP16_TO_FP32(x[ib].d) * GGML_CPU_FP16_TO_FP32(y[ib].d) );
@@ -820,7 +859,7 @@ void ggml_vec_dot_q4_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
         acc = _mm256_fmadd_ps( d, q, acc );
     }
 
-    sumf = hsum_float_8(acc);
+    sumf = hsum_float_8(_mm256_add_ps(acc, acc1));
 #elif defined(__AVX__)
     __m256 accum = _mm256_setzero_ps();
     for (; ib + 1 < nb; ib += 2) {
@@ -960,7 +999,63 @@ void ggml_vec_dot_q4_1_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
     float summs = 0;
 
-    // Main loop
+    // Second accumulator: two blocks per iteration break the loop-carried FMA chain (latency-bound at one block)
+    __m256 acc1 = _mm256_setzero_ps();
+    float summs1 = 0.0f;
+    for (; ib + 1 < nb; ib += 2) {
+        {
+        const int ib0 = ib + 0;
+        const float d0 = GGML_CPU_FP16_TO_FP32(x[ib0].d);
+        const float d1 = GGML_CPU_FP16_TO_FP32(y[ib0].d);
+
+        summs += GGML_CPU_FP16_TO_FP32(x[ib0].m) * GGML_CPU_FP16_TO_FP32(y[ib0].s);
+
+        const __m256 d0v = _mm256_set1_ps( d0 );
+        const __m256 d1v = _mm256_set1_ps( d1 );
+
+        // Compute combined scales
+        const __m256 d0d1 = _mm256_mul_ps( d0v, d1v );
+
+        // Load 16 bytes, and unpack 4 bit fields into bytes, making 32 bytes
+        const __m256i qx = bytes_from_nibbles_32(x[ib0].qs);
+        const __m256i qy = _mm256_loadu_si256( (const __m256i *)y[ib0].qs );
+
+        const __m256 xy = mul_sum_us8_pairs_float(qx, qy);
+
+        // Accumulate d0*d1*x*y
+#if defined(__AVX2__)
+        acc = _mm256_fmadd_ps( d0d1, xy, acc );
+#else
+        acc = _mm256_add_ps( _mm256_mul_ps( d0d1, xy ), acc );
+#endif
+        }
+        {
+        const int ib1 = ib + 1;
+        const float d0 = GGML_CPU_FP16_TO_FP32(x[ib1].d);
+        const float d1 = GGML_CPU_FP16_TO_FP32(y[ib1].d);
+
+        summs1 += GGML_CPU_FP16_TO_FP32(x[ib1].m) * GGML_CPU_FP16_TO_FP32(y[ib1].s);
+
+        const __m256 d0v = _mm256_set1_ps( d0 );
+        const __m256 d1v = _mm256_set1_ps( d1 );
+
+        // Compute combined scales
+        const __m256 d0d1 = _mm256_mul_ps( d0v, d1v );
+
+        // Load 16 bytes, and unpack 4 bit fields into bytes, making 32 bytes
+        const __m256i qx = bytes_from_nibbles_32(x[ib1].qs);
+        const __m256i qy = _mm256_loadu_si256( (const __m256i *)y[ib1].qs );
+
+        const __m256 xy = mul_sum_us8_pairs_float(qx, qy);
+
+        // Accumulate d0*d1*x*y
+#if defined(__AVX2__)
+        acc1 = _mm256_fmadd_ps( d0d1, xy, acc1 );
+#else
+        acc1 = _mm256_add_ps( _mm256_mul_ps( d0d1, xy ), acc1 );
+#endif
+        }
+    }
     for (; ib < nb; ++ib) {
         const float d0 = GGML_CPU_FP16_TO_FP32(x[ib].d);
         const float d1 = GGML_CPU_FP16_TO_FP32(y[ib].d);
@@ -987,7 +1082,7 @@ void ggml_vec_dot_q4_1_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const voi
 #endif
     }
 
-    *s = hsum_float_8(acc) + summs;
+    *s = hsum_float_8(_mm256_add_ps(acc, acc1)) + summs + summs1;
 #else
     UNUSED(nb);
     UNUSED(x);
@@ -1289,7 +1384,44 @@ void ggml_vec_dot_q5_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     // Initialize accumulator with zeros
     __m256 acc = _mm256_setzero_ps();
 
-    // Main loop
+    // Second accumulator: two blocks per iteration break the loop-carried FMA chain (latency-bound at one block)
+    __m256 acc1 = _mm256_setzero_ps();
+    for (; ib + 1 < nb; ib += 2) {
+        {
+        const int ib0 = ib + 0;
+        /* Compute combined scale for the block */
+        const __m256 d = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x[ib0].d) * GGML_CPU_FP16_TO_FP32(y[ib0].d));
+
+        __m256i qx = bytes_from_nibbles_32(x[ib0].qs);
+        __m256i bxhi = bytes_from_bits_32(x[ib0].qh);
+        bxhi = _mm256_andnot_si256(bxhi, _mm256_set1_epi8((char)0xF0));
+        qx = _mm256_or_si256(qx, bxhi);
+
+        __m256i qy = _mm256_loadu_si256((const __m256i *)y[ib0].qs);
+
+        const __m256 q = mul_sum_i8_pairs_float(qx, qy);
+
+        /* Multiply q with scale and accumulate */
+        acc = _mm256_fmadd_ps(d, q, acc);
+        }
+        {
+        const int ib1 = ib + 1;
+        /* Compute combined scale for the block */
+        const __m256 d = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x[ib1].d) * GGML_CPU_FP16_TO_FP32(y[ib1].d));
+
+        __m256i qx = bytes_from_nibbles_32(x[ib1].qs);
+        __m256i bxhi = bytes_from_bits_32(x[ib1].qh);
+        bxhi = _mm256_andnot_si256(bxhi, _mm256_set1_epi8((char)0xF0));
+        qx = _mm256_or_si256(qx, bxhi);
+
+        __m256i qy = _mm256_loadu_si256((const __m256i *)y[ib1].qs);
+
+        const __m256 q = mul_sum_i8_pairs_float(qx, qy);
+
+        /* Multiply q with scale and accumulate */
+        acc1 = _mm256_fmadd_ps(d, q, acc1);
+        }
+    }
     for (; ib < nb; ++ib) {
         /* Compute combined scale for the block */
         const __m256 d = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x[ib].d) * GGML_CPU_FP16_TO_FP32(y[ib].d));
@@ -1307,7 +1439,7 @@ void ggml_vec_dot_q5_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
         acc = _mm256_fmadd_ps(d, q, acc);
     }
 
-    *s = hsum_float_8(acc);
+    *s = hsum_float_8(_mm256_add_ps(acc, acc1));
 #elif defined(__AVX__)
     // Initialize accumulator with zeros
     __m256 acc = _mm256_setzero_ps();
@@ -1371,7 +1503,47 @@ void ggml_vec_dot_q5_1_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
     float summs = 0.0f;
 
-    // Main loop
+    // Second accumulator: two blocks per iteration break the loop-carried FMA chain (latency-bound at one block)
+    __m256 acc1 = _mm256_setzero_ps();
+    float summs1 = 0.0f;
+    for (; ib + 1 < nb; ib += 2) {
+        {
+        const int ib0 = ib + 0;
+        const __m256 dx = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x[ib0].d));
+
+        summs += GGML_CPU_FP16_TO_FP32(x[ib0].m) * GGML_CPU_FP16_TO_FP32(y[ib0].s);
+
+        __m256i qx = bytes_from_nibbles_32(x[ib0].qs);
+        __m256i bxhi = bytes_from_bits_32(x[ib0].qh);
+        bxhi = _mm256_and_si256(bxhi, _mm256_set1_epi8(0x10));
+        qx = _mm256_or_si256(qx, bxhi);
+
+        const __m256 dy = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(y[ib0].d));
+        const __m256i qy = _mm256_loadu_si256((const __m256i *)y[ib0].qs);
+
+        const __m256 q = mul_sum_us8_pairs_float(qx, qy);
+
+        acc = _mm256_fmadd_ps(q, _mm256_mul_ps(dx, dy), acc);
+        }
+        {
+        const int ib1 = ib + 1;
+        const __m256 dx = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x[ib1].d));
+
+        summs1 += GGML_CPU_FP16_TO_FP32(x[ib1].m) * GGML_CPU_FP16_TO_FP32(y[ib1].s);
+
+        __m256i qx = bytes_from_nibbles_32(x[ib1].qs);
+        __m256i bxhi = bytes_from_bits_32(x[ib1].qh);
+        bxhi = _mm256_and_si256(bxhi, _mm256_set1_epi8(0x10));
+        qx = _mm256_or_si256(qx, bxhi);
+
+        const __m256 dy = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(y[ib1].d));
+        const __m256i qy = _mm256_loadu_si256((const __m256i *)y[ib1].qs);
+
+        const __m256 q = mul_sum_us8_pairs_float(qx, qy);
+
+        acc1 = _mm256_fmadd_ps(q, _mm256_mul_ps(dx, dy), acc1);
+        }
+    }
     for (; ib < nb; ++ib) {
         const __m256 dx = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x[ib].d));
 
@@ -1390,7 +1562,7 @@ void ggml_vec_dot_q5_1_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const voi
         acc = _mm256_fmadd_ps(q, _mm256_mul_ps(dx, dy), acc);
     }
 
-    *s = hsum_float_8(acc) + summs;
+    *s = hsum_float_8(_mm256_add_ps(acc, acc1)) + summs + summs1;
 #elif defined(__AVX__)
     // Initialize accumulator with zeros
     __m256 acc = _mm256_setzero_ps();
@@ -4150,34 +4322,54 @@ void ggml_vec_dot_iq4_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
 
 #if defined __AVX2__
 
-    const __m128i values128 = _mm_loadu_si128((const __m128i*)kvalues_iq4nl);
-    const __m128i m4b  = _mm_set1_epi8(0x0f);
+    // Both nibble halves of 16 bytes are decoded in one 256-bit register: lane 0 takes the low nibbles (elements
+    // 0..15), lane 1 the high nibbles (16..31), through one broadcast load, one lane-wise shift and one shuffle.
+    const __m256i values256 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) kvalues_iq4nl));
+    const __m256i m4b       = _mm256_set1_epi8(0x0f);
+    const __m256i nib_shift = _mm256_setr_epi32(0, 0, 0, 0, 4, 4, 4, 4);
+    // byte-shuffle controls that broadcast int16 scale i of a 128-bit vector to every 16-bit lane
+    static const uint8_t scale_pick[8][32] = {
+#define LLMICE_PICK(i) { 2*(i), 2*(i)+1, 2*(i), 2*(i)+1, 2*(i), 2*(i)+1, 2*(i), 2*(i)+1, 2*(i), 2*(i)+1, 2*(i), 2*(i)+1, 2*(i), 2*(i)+1, 2*(i), 2*(i)+1, \
+                         2*(i), 2*(i)+1, 2*(i), 2*(i)+1, 2*(i), 2*(i)+1, 2*(i), 2*(i)+1, 2*(i), 2*(i)+1, 2*(i), 2*(i)+1, 2*(i), 2*(i)+1, 2*(i), 2*(i)+1 }
+        LLMICE_PICK(0), LLMICE_PICK(1), LLMICE_PICK(2), LLMICE_PICK(3), LLMICE_PICK(4), LLMICE_PICK(5), LLMICE_PICK(6), LLMICE_PICK(7)
+#undef LLMICE_PICK
+    };
 
     __m256 accum = _mm256_setzero_ps();
     for (int ibl = 0; ibl < nb; ++ibl) {
         const uint8_t * qs = x[ibl].qs;
         const int8_t  * q8 = y[ibl].qs;
-        uint16_t sh = x[ibl].scales_h;
+
+        // eight 6-bit sub-block scales (low 4 bits from scales_l, high 2 bits from scales_h), minus 32, as int16
+        uint32_t sl32;
+        memcpy(&sl32, x[ibl].scales_l, sizeof(sl32));
+        const __m128i sl  = _mm_cvtsi32_si128((int) sl32);
+        const __m128i nib = _mm_unpacklo_epi8(_mm_and_si128(sl, _mm_set1_epi8(0x0f)),
+                                              _mm_and_si128(_mm_srli_epi16(sl, 4), _mm_set1_epi8(0x0f)));
+#if defined(__BMI2__)
+        const uint64_t hb = _pdep_u64((uint64_t) x[ibl].scales_h, 0x0303030303030303ULL);
+#else
+        uint64_t hb = 0;
+        for (int i = 0; i < 8; ++i) hb |= (uint64_t) ((x[ibl].scales_h >> (2*i)) & 3) << (8*i);
+#endif
+        const __m128i lsb  = _mm_sub_epi8(_mm_or_si128(nib, _mm_slli_epi16(_mm_cvtsi64_si128((long long) hb), 4)), _mm_set1_epi8(32));
+        const __m256i ls16 = _mm256_broadcastsi128_si256(_mm_cvtepi8_epi16(lsb));
+
         __m256i sumi1 = _mm256_setzero_si256();
         __m256i sumi2 = _mm256_setzero_si256();
         for (int ib = 0; ib < QK_K/32; ib += 2) {
-            const __m128i q4bits_1 = _mm_loadu_si128((const __m128i*)qs);  qs += 16;
-            const __m128i q4bits_2 = _mm_loadu_si128((const __m128i*)qs);  qs += 16;
+            const __m256i bits_1 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) qs)); qs += 16;
+            const __m256i bits_2 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) qs)); qs += 16;
             const __m256i q8b_1 = _mm256_loadu_si256((const __m256i *)q8); q8 += 32;
             const __m256i q8b_2 = _mm256_loadu_si256((const __m256i *)q8); q8 += 32;
-            const __m256i q4b_1 = MM256_SET_M128I(_mm_shuffle_epi8(values128, _mm_and_si128(_mm_srli_epi16(q4bits_1, 4), m4b)),
-                                                  _mm_shuffle_epi8(values128, _mm_and_si128(q4bits_1, m4b)));
-            const __m256i q4b_2 = MM256_SET_M128I(_mm_shuffle_epi8(values128, _mm_and_si128(_mm_srli_epi16(q4bits_2, 4), m4b)),
-                                                  _mm_shuffle_epi8(values128, _mm_and_si128(q4bits_2, m4b)));
+            const __m256i q4b_1 = _mm256_shuffle_epi8(values256, _mm256_and_si256(_mm256_srlv_epi32(bits_1, nib_shift), m4b));
+            const __m256i q4b_2 = _mm256_shuffle_epi8(values256, _mm256_and_si256(_mm256_srlv_epi32(bits_2, nib_shift), m4b));
             const __m256i p16_1 = mul_add_epi8(q4b_1, q8b_1);
             const __m256i p16_2 = mul_add_epi8(q4b_2, q8b_2);
-            const int16_t ls1 = ((x[ibl].scales_l[ib/2] & 0xf) | ((sh << 4) & 0x30)) - 32;
-            const int16_t ls2 = ((x[ibl].scales_l[ib/2] >>  4) | ((sh << 2) & 0x30)) - 32;
-            sh >>= 4;
-            const __m256i p_1 = _mm256_madd_epi16(p16_1, _mm256_set1_epi16(ls1));
-            const __m256i p_2 = _mm256_madd_epi16(p16_2, _mm256_set1_epi16(ls2));
-            sumi1 = _mm256_add_epi32(p_1, sumi1);
-            sumi2 = _mm256_add_epi32(p_2, sumi2);
+            const __m256i s_1 = _mm256_shuffle_epi8(ls16, _mm256_loadu_si256((const __m256i *) scale_pick[ib + 0]));
+            const __m256i s_2 = _mm256_shuffle_epi8(ls16, _mm256_loadu_si256((const __m256i *) scale_pick[ib + 1]));
+            sumi1 = _mm256_add_epi32(_mm256_madd_epi16(p16_1, s_1), sumi1);
+            sumi2 = _mm256_add_epi32(_mm256_madd_epi16(p16_2, s_2), sumi2);
         }
         accum = _mm256_fmadd_ps(_mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x[ibl].d)*y[ibl].d),
                 _mm256_cvtepi32_ps(_mm256_add_epi32(sumi1, sumi2)), accum);
