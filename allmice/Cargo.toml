@@ -9,7 +9,12 @@ license = "MIT"
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
+
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [profile.release]
 opt-level = 3

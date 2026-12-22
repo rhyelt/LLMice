@@ -601,6 +601,13 @@ struct common_params {
     bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
     bool kv_unified        = false; // enable unified KV cache
 
+    // TriAttention KV compression (see llama_triattn_params)
+    int32_t triattn_budget   = 0;    // tokens kept per sequence, 0 = off
+    int32_t triattn_interval = 128;  // slack above the budget before a compression
+    int32_t triattn_sink     = 4;    // oldest tokens never evicted
+    int32_t triattn_recent   = 64;   // newest tokens never evicted
+    int32_t triattn_mode     = 0;    // llama_triattn_mode
+
     bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
     bool verbose_prompt    = false; // print prompt tokens before generation
     bool display_prompt    = true;  // print prompt before generation

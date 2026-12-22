@@ -276,6 +276,10 @@ struct server_slot {
 
     common_memory mem;
 
+    // TriAttention: tokens evicted from the KV cache no longer match prompt.tokens, so the cache is not reusable
+    llama_context * ctx_tri  = nullptr;
+    int64_t         tri_mark = 0;
+
     // multimodal
     mtmd_context * mctx = nullptr;
     mtmd::batch_ptr mbatch = nullptr;
@@ -701,6 +705,10 @@ struct server_slot {
 
             // mtmd_helper always re-eval the whole prompt
             if (task->type == SERVER_TASK_TYPE_TTS) {
+                prompt_clear();
+            }
+
+            if (ctx_tri && llama_triattn_n_evicted(ctx_tri) != tri_mark) {
                 prompt_clear();
             }
 
@@ -1561,6 +1569,7 @@ private:
             slot.ctx_tgt = ctx_tgt;
             slot.ctx_dft = ctx_dft;
             slot.mem.init(ctx_tgt, ctx_dft);
+            slot.ctx_tri = ctx_tgt;
             slot.spec    = spec.get();
             slot.n_ctx   = n_ctx_slot();
 
@@ -2093,6 +2102,7 @@ private:
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
 
         slot.task = std::make_unique<const server_task>(std::move(task));
+        slot.tri_mark = slot.ctx_tri ? llama_triattn_n_evicted(slot.ctx_tri) : 0;
 
         if (slot.task->type == SERVER_TASK_TYPE_TTS) {
             slot.state = SLOT_STATE_PROCESSING_PROMPT;

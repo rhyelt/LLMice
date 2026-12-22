@@ -1,5 +1,7 @@
 #pragma once
 
+#include <memory>
+
 #include "llama.h"
 #include "llama-ext.h"
 #include "llama-cparams.h"
@@ -70,6 +72,8 @@ struct llama_context {
     uint32_t n_batch()   const;
     uint32_t n_ubatch()  const;
     uint32_t n_seq_max() const;
+
+    std::unique_ptr<class llama_triattn> triattn; // KV compression, null when off
 
     uint32_t n_threads()       const;
     uint32_t n_threads_batch() const;

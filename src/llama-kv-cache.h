@@ -158,6 +158,7 @@ public:
     //
 
     uint32_t get_size()     const;
+    uint32_t get_n_rot_k()  const { return n_rot_k; } // Hadamard rotation width of stored keys, 0 = plain keys
     uint32_t get_n_seq_max() const;
     uint32_t get_n_stream() const;
 

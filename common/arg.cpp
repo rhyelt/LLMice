@@ -1721,6 +1721,45 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_UNIFIED").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_BATCHED, LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_PARALLEL, LLAMA_EXAMPLE_SPECULATIVE}));
     add_opt(common_arg(
+        {"--triattn-budget"}, "N",
+        "keep at most about N tokens of each sequence in the KV cache by evicting the least useful ones (TriAttention, 0 = off, default: 0)",
+        [](common_params & params, int value) {
+            params.triattn_budget = value;
+        }
+    ).set_env("LLAMA_ARG_TRIATTN_BUDGET").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
+        {"--triattn-mode"}, "{trig,trig-only,recent,random}",
+        "how TriAttention scores tokens (default: trig)",
+        [](common_params & params, const std::string & value) {
+            if      (value == "trig")      { params.triattn_mode = LLAMA_TRIATTN_MODE_TRIG; }
+            else if (value == "trig-only") { params.triattn_mode = LLAMA_TRIATTN_MODE_TRIG_ONLY; }
+            else if (value == "recent")    { params.triattn_mode = LLAMA_TRIATTN_MODE_RECENT; }
+            else if (value == "random")    { params.triattn_mode = LLAMA_TRIATTN_MODE_RANDOM; }
+            else { throw std::invalid_argument("unknown TriAttention mode: " + value); }
+        }
+    ).set_env("LLAMA_ARG_TRIATTN_MODE").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
+        {"--triattn-interval"}, "N",
+        "tokens a sequence may grow past the budget before it is compressed again (default: 128)",
+        [](common_params & params, int value) {
+            params.triattn_interval = value;
+        }
+    ).set_env("LLAMA_ARG_TRIATTN_INTERVAL").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
+        {"--triattn-sink"}, "N",
+        "oldest tokens TriAttention never evicts (default: 4)",
+        [](common_params & params, int value) {
+            params.triattn_sink = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
+        {"--triattn-recent"}, "N",
+        "newest tokens TriAttention never evicts (default: 64)",
+        [](common_params & params, int value) {
+            params.triattn_recent = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
         {"--cache-idle-slots"},
         {"--no-cache-idle-slots"},
         "save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)",

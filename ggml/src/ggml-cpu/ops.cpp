@@ -6597,11 +6597,23 @@ static void ggml_compute_forward_rope_flt(
     }
 }
 
+static ggml_cpu_rope_tap_t g_rope_tap      = nullptr;
+static void *              g_rope_tap_data = nullptr;
+
+void ggml_cpu_set_rope_tap(ggml_cpu_rope_tap_t fn, void * user_data) {
+    g_rope_tap_data = user_data;
+    g_rope_tap      = fn;
+}
+
 void ggml_compute_forward_rope(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
 
     const ggml_tensor * src0 = dst->src[0];
+
+    if (params->ith == 0 && g_rope_tap != nullptr) {
+        g_rope_tap(g_rope_tap_data, dst);
+    }
 
     switch (src0->type) {
         case GGML_TYPE_F16:

@@ -783,6 +783,13 @@ struct llama_mmap::impl {
         if (fd_dup >= 0) {
             posix_fadvise(fd_dup, 0, 0, POSIX_FADV_DONTNEED); // drop pages that were cached but no longer mapped
         }
+#elif defined(__APPLE__)
+        // clean file pages: the kernel may reclaim them now and the next access refaults from the file
+        for (const auto & frag : mapped_fragments) {
+            if (madvise((char *) addr + frag.first, frag.second - frag.first, MADV_DONTNEED) == 0) {
+                n += frag.second - frag.first;
+            }
+        }
 #endif
         return n;
     }
@@ -795,6 +802,20 @@ struct llama_mmap::impl {
     std::shared_ptr<std::atomic<int>>  epoch  = std::make_shared<std::atomic<int>>(0);
 
     void wake() {
+#ifdef __APPLE__
+        for (const auto & frag : mapped_fragments) {
+            for (const auto & r : ranges_complement(lazy_ranges_kept, size)) {
+                const size_t beg = std::max(r.first, frag.first);
+                const size_t end = std::min(r.second, frag.second);
+                if (beg < end) {
+                    // the asynchronous read-ahead hint; the page-aligned start is rounded down
+                    const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+                    const size_t b = beg / page * page;
+                    madvise((char *) addr + b, end - b, MADV_WILLNEED);
+                }
+            }
+        }
+#endif
 #ifdef __linux__
         if (fd_dup < 0) {
             return;
@@ -903,6 +924,7 @@ done:
         GGML_UNUSED(numa);
 
         size = file->size();
+        lazy_ranges_kept = lazy_ranges;
 
         HANDLE hFile = (HANDLE) _get_osfhandle(file->file_id());
 
@@ -953,6 +975,31 @@ done:
         GGML_UNUSED(last);
     }
 
+    llama_mmap::ranges lazy_ranges_kept;
+
+    // llmice: VirtualUnlock on pages that were never locked removes them from the working set. The pages move to the
+    // standby list (the file is the backing store, nothing is written), and the next access refaults them.
+    size_t drop() {
+        VirtualUnlock(addr, size);
+        return size;
+    }
+
+    // read everything except the lazy ranges back, in one call so the reads are issued together
+    void wake() {
+#if _WIN32_WINNT >= 0x602
+        std::vector<WIN32_MEMORY_RANGE_ENTRY> entries;
+        for (const auto & range : ranges_complement(lazy_ranges_kept, size)) {
+            WIN32_MEMORY_RANGE_ENTRY entry;
+            entry.VirtualAddress = (char *) addr + range.first;
+            entry.NumberOfBytes  = (SIZE_T) (range.second - range.first);
+            entries.push_back(entry);
+        }
+        if (!entries.empty()) {
+            PrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) entries.size(), entries.data(), 0);
+        }
+#endif
+    }
+
     ~impl() {
         if (hMapping) {
             if (addr) {
@@ -998,7 +1045,7 @@ void * llama_mmap::addr() const { return pimpl->addr; }
 
 void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
 
-#ifdef _POSIX_MAPPED_FILES
+#if defined(_POSIX_MAPPED_FILES) || defined(_WIN32)
 size_t llama_mmap::drop() { return pimpl->drop(); }
 void   llama_mmap::wake() { pimpl->wake(); }
 #else

@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "llama-triattn.h"
 
 #include "ggml.h"
 #include "llama-arch.h"
@@ -2644,6 +2645,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // wait for the computation to finish (automatically done when obtaining the model output)
     //synchronize();
 
+    if (triattn && triattn->get_params().auto_compress && batch_inp.tokens.size() <= 32) {
+        for (uint32_t s = 0; s < cparams.n_seq_max; ++s) {
+            if (memory->seq_pos_max(s) >= 0) {
+                triattn->compress(memory.get(), s);
+            }
+        }
+    }
+
     return 0;
 }
 
@@ -3174,10 +3183,13 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
+    if (triattn) { triattn->install(); }
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
+
+    if (triattn) { triattn->uninstall(); }
 
     // stop polling while the other backends wrap up
     if (tp != nullptr && pause_fn != nullptr && ggml_backend_sched_get_n_splits(sched.get()) > 1) {
@@ -5233,4 +5245,35 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
+}
+
+//
+// TriAttention
+//
+
+struct llama_triattn_params llama_triattn_default_params(void);
+
+bool llama_triattn_init(llama_context * ctx, llama_triattn_params params) {
+    ctx->triattn.reset();
+    if (params.budget <= 0) {
+        return true;
+    }
+    auto t = std::make_unique<llama_triattn>(ctx->get_model(), params, llama_n_threads(ctx));
+    if (ctx->get_memory() == nullptr || !t->supports(ctx->get_memory())) {
+        LLAMA_LOG_WARN("%s: this memory type or K cache type cannot be compressed, TriAttention stays off\n", __func__);
+        return false;
+    }
+    ctx->triattn = std::move(t);
+    return true;
+}
+
+int32_t llama_triattn_compress(llama_context * ctx, llama_seq_id seq_id) {
+    if (!ctx->triattn) {
+        return -1;
+    }
+    return ctx->triattn->compress(ctx->get_memory(), seq_id);
+}
+
+int64_t llama_triattn_n_evicted(const llama_context * ctx) {
+    return ctx->triattn ? ctx->triattn->n_evicted() : 0;
 }

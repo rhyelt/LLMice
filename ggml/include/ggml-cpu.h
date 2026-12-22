@@ -123,6 +123,13 @@ extern "C" {
 
     GGML_BACKEND_API const struct ggml_type_traits_cpu * ggml_get_type_traits_cpu(enum ggml_type type);
 
+    // Observer for RoPE nodes on the CPU backend, called on thread 0 at the start of each GGML_OP_ROPE node, before the
+    // other threads are released into it: dst->src[0] is the pre-rotation tensor and is final at that point.
+    // Used by llama.cpp's TriAttention KV compression to learn the pre-RoPE query statistics online.
+    // Pass NULL to remove it. One observer per process; the caller sets it around its own graph computes.
+    typedef void (*ggml_cpu_rope_tap_t)(void * user_data, const struct ggml_tensor * rope);
+    GGML_BACKEND_API void ggml_cpu_set_rope_tap(ggml_cpu_rope_tap_t fn, void * user_data);
+
     GGML_BACKEND_API void ggml_cpu_init(void);
 
     //

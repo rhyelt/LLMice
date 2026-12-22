@@ -793,6 +793,47 @@ extern "C" {
     // seq_id < 0 : match any sequence [TAG_LLAMA_SEQ_ID_NEG]
     // p0 < 0     : [0,  p1]
     // p1 < 0     : [p0, inf)
+    //
+    // TriAttention KV compression (LLMice)
+    //
+    // Keeps the cache of a sequence at about `budget` tokens by evicting the cached keys the future queries are least
+    // likely to attend to. The score of a key is the dot product of the cached (post-RoPE) key with a "virtual query":
+    // the running mean of the layer's pre-RoPE queries, rotated to the next position and averaged over a set of future
+    // offsets. The mean is learned online from the model's own queries, so no per-model calibration is needed.
+    // CPU backend only (the statistics are read from the CPU RoPE op); other setups fall back to sink + recency.
+    //
+    enum llama_triattn_mode {
+        LLAMA_TRIATTN_MODE_TRIG    = 0, // trigonometric score + norm term (default)
+        LLAMA_TRIATTN_MODE_TRIG_ONLY = 1, // trigonometric score only
+        LLAMA_TRIATTN_MODE_RECENT  = 2, // attention sinks + most recent tokens only (StreamingLLM), no statistics
+        LLAMA_TRIATTN_MODE_RANDOM  = 3, // random eviction, for evaluation baselines
+    };
+
+    struct llama_triattn_params {
+        int32_t budget;       // tokens kept per sequence after a compression, 0 = disabled
+        int32_t interval;     // compress when a sequence holds more than budget + interval tokens
+        int32_t n_sink;       // oldest tokens, never evicted
+        int32_t n_recent;     // newest tokens, never evicted
+        int32_t max_offset;   // largest future offset (tokens) averaged into the virtual query
+        int32_t mode;         // enum llama_triattn_mode
+        float   norm_weight;  // weight of the norm term
+        float   decay;        // per-token decay of the query statistics (1.0 = plain mean)
+        float   recent_mix;   // share of the newest queries (last ~15 tokens) in the virtual query, 0..1
+        bool    auto_compress; // compress from llama_decode once a generation step (<= 32 tokens) leaves the cache over the limit
+    };
+
+    LLAMA_API struct llama_triattn_params llama_triattn_default_params(void);
+
+    // Enable TriAttention on a context. Returns false (and leaves it disabled) if the memory is not supported:
+    // hybrid / recurrent memory, a rotated or quantized K cache, M-RoPE models.
+    LLAMA_API bool llama_triattn_init(struct llama_context * ctx, struct llama_triattn_params params);
+
+    // Compress one sequence now. Returns the number of evicted tokens, or < 0 if unsupported.
+    LLAMA_API int32_t llama_triattn_compress(struct llama_context * ctx, llama_seq_id seq_id);
+
+    // Number of tokens evicted by this context so far.
+    LLAMA_API int64_t llama_triattn_n_evicted(const struct llama_context * ctx);
+
     LLAMA_API bool llama_memory_seq_rm(
             llama_memory_t mem,
               llama_seq_id seq_id,

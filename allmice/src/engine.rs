@@ -1,11 +1,10 @@
 //! One llmice-server process per loaded model, plus the manager that loads, reuses and unloads them.
 use crate::store::*;
+use crate::sys::{self, ENGINE_EXE};
 use crate::util::*;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs::File;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Sender};
@@ -20,7 +19,7 @@ fn exe_dir() -> PathBuf {
 }
 
 fn is_exec(p: &PathBuf) -> bool {
-    std::fs::metadata(p).map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+    crate::sys::is_exec(p)
 }
 
 pub fn find_engine() -> Option<PathBuf> {
@@ -29,13 +28,13 @@ pub fn find_engine() -> Option<PathBuf> {
     if let Some(e) = env_first(&["ALLMICE_ENGINE"]) {
         cands.push(PathBuf::from(e));
     }
-    cands.push(here.join("../build/bin/llmice-server"));
-    cands.push(here.join("../../../build/bin/llmice-server")); // allmice/target/release -> repo root
-    cands.push(here.join("../../build/bin/llmice-server"));
-    cands.push(here.join("llmice-server"));
+    cands.push(here.join(format!("../build/bin/{}", ENGINE_EXE)));
+    cands.push(here.join(format!("../../../build/bin/{}", ENGINE_EXE))); // allmice/target/release -> repo root
+    cands.push(here.join(format!("../../build/bin/{}", ENGINE_EXE)));
+    cands.push(here.join(ENGINE_EXE));
     if let Some(path) = std::env::var_os("PATH") {
         for d in std::env::split_paths(&path) {
-            cands.push(d.join("llmice-server"));
+            cands.push(d.join(ENGINE_EXE));
         }
     }
     cands.into_iter().find(is_exec).and_then(|p| std::fs::canonicalize(p).ok())
@@ -46,18 +45,7 @@ pub fn find_engine() -> Option<PathBuf> {
 /// compute-bound and uses every logical CPU.
 pub fn default_threads() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    let mut sib = std::collections::HashSet::new();
-    if let Ok(rd) = std::fs::read_dir("/sys/devices/system/cpu") {
-        for e in rd.flatten() {
-            let n = e.file_name().to_string_lossy().to_string();
-            if n.starts_with("cpu") && n[3..].chars().all(|c| c.is_ascii_digit()) && n.len() > 3 {
-                if let Ok(s) = std::fs::read_to_string(e.path().join("topology/thread_siblings_list")) {
-                    sib.insert(s.trim().to_string());
-                }
-            }
-        }
-    }
-    let phys = if sib.is_empty() { logical } else { sib.len() };
+    let phys = sys::physical_cores().unwrap_or(logical);
     if phys >= logical {
         return (logical, logical);
     }
@@ -86,13 +74,12 @@ fn spawner() -> &'static Mutex<Sender<SpawnReq>> {
                     }
                     _ => {}
                 }
-                unsafe {
-                    c.pre_exec(|| {
-                        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-                        Ok(())
-                    });
+                sys::die_with_parent(&mut c);
+                let r = c.spawn();
+                if let Ok(child) = &r {
+                    sys::after_spawn(child);
                 }
-                let _ = req.reply.send(c.spawn());
+                let _ = req.reply.send(r);
             }
         });
         Mutex::new(tx)
@@ -156,15 +143,7 @@ impl Engine {
 
     /// Resident memory of the engine process in bytes (0 if unavailable).
     pub fn rss(&self) -> u64 {
-        let pid = match self.st.lock().unwrap().child.as_ref().map(|c| c.id()) {
-            Some(p) => p,
-            None => return 0,
-        };
-        std::fs::read_to_string(format!("/proc/{}/status", pid))
-            .ok()
-            .and_then(|s| s.lines().find(|l| l.starts_with("VmRSS:")).and_then(|l| l.split_whitespace().nth(1).and_then(|x| x.parse::<u64>().ok())))
-            .map(|kb| kb * 1024)
-            .unwrap_or(0)
+        self.st.lock().unwrap().child.as_ref().map(sys::rss).unwrap_or(0)
     }
 
     pub fn alive(&self) -> bool {
@@ -211,6 +190,11 @@ impl Engine {
         if !idle_drop.is_empty() && idle_drop.chars().all(|c| c.is_ascii_digit()) && idle_drop.parse::<u64>().unwrap_or(0) > 0 {
             cmd.extend(["--idle-drop-seconds".into(), idle_drop.clone()]);
             idle_drop_secs = idle_drop.parse().unwrap_or(0);
+        }
+        // TriAttention: keep about N tokens of KV cache per conversation, evicting the least useful (off by default)
+        let tri = env_or(&["ALLMICE_TRIATTN"], "0");
+        if tri.parse::<u64>().map(|v| v > 0).unwrap_or(false) && !self.embedding {
+            cmd.extend(["--triattn-budget".into(), tri]);
         }
         let spec = env_or(&["ALLMICE_SPEC"], "ngram-mod");
         if spec != "none" && !self.embedding {
@@ -274,9 +258,7 @@ impl Engine {
         let child = self.st.lock().unwrap().child.take();
         if let Some(mut c) = child {
             if matches!(c.try_wait(), Ok(None)) {
-                unsafe {
-                    libc::kill(c.id() as i32, libc::SIGTERM);
-                }
+                sys::terminate(&c);
                 let t0 = Instant::now();
                 while t0.elapsed() < Duration::from_secs(8) {
                     if matches!(c.try_wait(), Ok(Some(_))) {

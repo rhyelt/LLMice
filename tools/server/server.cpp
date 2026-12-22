@@ -15,7 +15,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <clocale>
+#include <cstdlib>
 #include <exception>
 #include <mutex>
 #include <signal.h>
@@ -359,7 +362,37 @@ struct server_signal_handlers {
     std::thread th;
     std::atomic<bool> stopping{false};
 
+    // llmice: allmice sets LLMICE_PARENT_PID. When that process is gone this server shuts down too. Linux also has
+    // PR_SET_PDEATHSIG and Windows a job object; this covers macOS and is a second net elsewhere.
+    static void watch_parent() {
+        const char * env = getenv("LLMICE_PARENT_PID");
+        if (env == nullptr || atol(env) <= 0) {
+            return;
+        }
+        const long pid = atol(env);
+        std::thread([pid]() {
+#if defined (_WIN32)
+            HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, (DWORD) pid);
+            if (h == nullptr) {
+                return; // already gone or not ours to watch
+            }
+            WaitForSingleObject(h, INFINITE);
+            CloseHandle(h);
+            signal_handler(SIGINT);
+#else
+            while (true) {
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+                if (kill((pid_t) pid, 0) != 0 && errno == ESRCH) {
+                    signal_handler(SIGTERM);
+                    return;
+                }
+            }
+#endif
+        }).detach();
+    }
+
     void install() {
+        watch_parent();
 #if defined (__unix__) || (defined (__APPLE__) && defined (__MACH__))
         if (signal_waiter == nullptr) {
             signal_waiter = new server_fd_waiter();

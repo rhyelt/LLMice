@@ -23,9 +23,9 @@ pub fn env_or(names: &[&str], default: &str) -> String {
 }
 
 pub fn expanduser(p: &str) -> String {
-    if p == "~" || p.starts_with("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return format!("{}{}", home.to_string_lossy(), &p[1..]);
+    if p == "~" || p.starts_with("~/") || p.starts_with("~\\") {
+        if let Some(home) = crate::sys::home_dir() {
+            return format!("{}{}", home, &p[1..]);
         }
     }
     p.to_string()
@@ -38,7 +38,7 @@ pub fn models_dir() -> &'static str {
 
 pub fn cache_dir() -> &'static str {
     static V: OnceLock<String> = OnceLock::new();
-    V.get_or_init(|| expanduser("~/.cache/allmice"))
+    V.get_or_init(crate::sys::cache_dir)
 }
 
 pub fn default_ctx() -> u64 {

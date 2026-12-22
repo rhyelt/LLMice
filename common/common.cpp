@@ -1398,6 +1398,18 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     pimpl->context.reset(lctx);
 
+    if (params.triattn_budget > 0) {
+        llama_triattn_params tp = llama_triattn_default_params();
+        tp.budget   = params.triattn_budget;
+        tp.interval = params.triattn_interval;
+        tp.n_sink   = params.triattn_sink;
+        tp.n_recent = params.triattn_recent;
+        tp.mode     = params.triattn_mode;
+        if (!llama_triattn_init(lctx, tp)) {
+            COM_WRN("TriAttention is not available for this model/cache (%s), running with the full KV cache\n", "unsupported memory or quantized K cache");
+        }
+    }
+
     set_process_priority(params.cpuparams.priority);
 
     pimpl->threadpools.init(lctx, params);

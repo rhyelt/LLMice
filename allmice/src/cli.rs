@@ -22,12 +22,12 @@ Usage:
   allmice -v | --version
 
 Environment: ALLMICE_HOST, ALLMICE_MODELS, ALLMICE_CTX, ALLMICE_KEEP_ALIVE, ALLMICE_MAX_LOADED, ALLMICE_THREADS,
-ALLMICE_THREADS_BATCH, ALLMICE_IDLE_DROP, ALLMICE_EXPERT_IDLE, ALLMICE_LAZY, ALLMICE_SPEC, ALLMICE_ENGINE.
+ALLMICE_THREADS_BATCH, ALLMICE_IDLE_DROP, ALLMICE_EXPERT_IDLE, ALLMICE_LAZY, ALLMICE_SPEC, ALLMICE_TRIATTN, ALLMICE_ENGINE.
 ";
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn on_term(_: libc::c_int) {
+fn on_term() {
     STOP.store(true, Ordering::SeqCst);
 }
 
@@ -75,11 +75,7 @@ fn cmd_serve() -> Result<(), String> {
     let (host, port) = host_port();
     let listener = std::net::TcpListener::bind((host.as_str(), port)).map_err(|e| format!("cannot listen on {}:{}: {}", host, port, e))?;
     let mgr = api::init_manager();
-    unsafe {
-        libc::signal(libc::SIGTERM, on_term as *const () as usize);
-        libc::signal(libc::SIGINT, on_term as *const () as usize);
-        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-    }
+    crate::sys::on_terminate(on_term);
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(200));
         if STOP.load(Ordering::SeqCst) {
@@ -104,19 +100,13 @@ fn ensure_server() -> Result<(), String> {
     if server_up() {
         return Ok(());
     }
-    use std::os::unix::process::CommandExt;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let logdir = std::path::Path::new(cache_dir()).join("logs");
     let _ = std::fs::create_dir_all(&logdir);
     let log = std::fs::OpenOptions::new().create(true).append(true).open(logdir.join("server.log")).map_err(|e| e.to_string())?;
     let mut c = std::process::Command::new(exe);
     c.arg("serve").stdin(std::process::Stdio::null()).stdout(log.try_clone().map_err(|e| e.to_string())?).stderr(log);
-    unsafe {
-        c.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
+    crate::sys::detach(&mut c);
     c.spawn().map_err(|e| e.to_string())?;
     for _ in 0..100 {
         if server_up() {
@@ -124,7 +114,7 @@ fn ensure_server() -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    Err("could not start the allmice server (see ~/.cache/allmice/logs/server.log)".into())
+    Err(format!("could not start the allmice server (see {})", logdir.join("server.log").display()))
 }
 
 fn err_text(e: ureq::Error) -> String {
@@ -517,78 +507,13 @@ fn read_line(prompt: &str, on_first_key: &mut dyn FnMut()) -> Option<String> {
     if !std::io::stdin().is_terminal() {
         return plain_line();
     }
-    print!("{}", prompt);
-    let _ = std::io::stdout().flush();
-    unsafe {
-        let mut old: libc::termios = std::mem::zeroed();
-        if libc::tcgetattr(0, &mut old) != 0 {
-            return plain_line();
-        }
-        let mut raw = old;
-        raw.c_lflag &= !(libc::ICANON | libc::ECHO);
-        raw.c_cc[libc::VMIN] = 1;
-        raw.c_cc[libc::VTIME] = 0;
-        libc::tcsetattr(0, libc::TCSADRAIN, &raw);
-        let mut buf: Vec<u8> = Vec::new();
-        let mut first = true;
-        let redraw = |buf: &Vec<u8>| {
-            print!("\r\x1b[2K{}{}", prompt, String::from_utf8_lossy(buf));
+    match crate::sys::raw_line(prompt, on_first_key) {
+        Some(r) => r,
+        None => {
+            print!("{}", prompt);
             let _ = std::io::stdout().flush();
-        };
-        let result = loop {
-            let mut b = [0u8; 1];
-            let n = libc::read(0, b.as_mut_ptr() as *mut libc::c_void, 1);
-            if n <= 0 {
-                break if buf.is_empty() { None } else { Some(String::from_utf8_lossy(&buf).to_string()) };
-            }
-            if first {
-                first = false;
-                on_first_key();
-            }
-            match b[0] {
-                b'\n' | b'\r' => {
-                    println!();
-                    break Some(String::from_utf8_lossy(&buf).to_string());
-                }
-                4 if buf.is_empty() => {
-                    println!();
-                    break None;
-                }
-                3 => {
-                    println!("^C");
-                    break Some(String::new());
-                }
-                127 | 8 => {
-                    while let Some(last) = buf.pop() {
-                        if last & 0xC0 != 0x80 {
-                            break;
-                        }
-                    }
-                    redraw(&buf);
-                }
-                27 => {
-                    // swallow an escape sequence (arrow keys etc.) without blocking on a lone Esc
-                    let mut tio = raw;
-                    tio.c_cc[libc::VMIN] = 0;
-                    tio.c_cc[libc::VTIME] = 1;
-                    libc::tcsetattr(0, libc::TCSANOW, &tio);
-                    let mut x = [0u8; 1];
-                    if libc::read(0, x.as_mut_ptr() as *mut libc::c_void, 1) == 1 && x[0] == b'[' {
-                        while libc::read(0, x.as_mut_ptr() as *mut libc::c_void, 1) == 1 && !(0x40..=0x7e).contains(&x[0]) {}
-                    }
-                    libc::tcsetattr(0, libc::TCSANOW, &raw);
-                }
-                c if c >= 32 || c == b'\t' => {
-                    buf.push(c);
-                    if std::str::from_utf8(&buf).is_ok() {
-                        redraw(&buf);
-                    }
-                }
-                _ => {}
-            }
-        };
-        libc::tcsetattr(0, libc::TCSADRAIN, &old);
-        result
+            plain_line()
+        }
     }
 }
 
