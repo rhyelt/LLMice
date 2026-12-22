@@ -1,0 +1,138 @@
+//! Registry client: pull a model (manifest, config and layers) with resume and sha256 verification.
+use crate::store::*;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::time::{Duration, Instant};
+
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(60)).timeout_read(Duration::from_secs(60)).build()
+}
+
+fn fetch_bytes(ag: &ureq::Agent, url: &str, accept: &str) -> Result<Vec<u8>, String> {
+    match ag.get(url).set("Accept", accept).call() {
+        Ok(r) => {
+            let mut b = Vec::new();
+            r.into_reader().read_to_end(&mut b).map_err(|e| format!("pull model manifest: {}", e))?;
+            Ok(b)
+        }
+        Err(ureq::Error::Status(404, _)) => Err("pull model manifest: file does not exist".into()),
+        Err(ureq::Error::Status(c, _)) => Err(format!("pull model manifest: HTTP {}", c)),
+        Err(e) => Err(format!("pull model manifest: {}", e)),
+    }
+}
+
+pub fn pull_model(raw_name: &str, emit: &mut dyn FnMut(Value) -> bool) -> Result<(), String> {
+    // emit returns false when the consumer is gone (client disconnected): stop pulling
+    macro_rules! say {
+        ($e:expr) => {
+            if !emit($e) {
+                return Err("cancelled".to_string());
+            }
+        };
+    }
+    let name = ModelName::parse(raw_name)?;
+    let base = format!("https://{}/v2/{}/{}", name.host, name.ns, name.name);
+    say!(json!({"status": "pulling manifest"}));
+    let accept = "application/vnd.docker.distribution.manifest.v2+json";
+    let ag = agent();
+    let mut manifest_raw = fetch_bytes(&ag, &format!("{}/manifests/{}", base, name.tag), accept)?;
+    let mut manifest: Value = serde_json::from_slice(&manifest_raw).map_err(|e| format!("bad manifest: {}", e))?;
+    if manifest.get("mediaType").and_then(|v| v.as_str()).map(|s| s.ends_with("manifest.list.v2+json")).unwrap_or(false) {
+        let pick = manifest
+            .get("manifests")
+            .and_then(|m| m.as_array())
+            .and_then(|a| a.iter().find(|x| x.get("runner").and_then(|r| r.as_str()).unwrap_or("llamacpp") == "llamacpp" || x.get("format").and_then(|f| f.as_str()) == Some("gguf")))
+            .cloned()
+            .ok_or("no compatible manifest in manifest list")?;
+        let dg = pick.get("digest").and_then(|d| d.as_str()).ok_or("manifest list entry has no digest")?;
+        manifest_raw = fetch_bytes(&ag, &format!("{}/manifests/{}", base, dg), accept)?;
+        manifest = serde_json::from_slice(&manifest_raw).map_err(|e| format!("bad manifest: {}", e))?;
+    }
+    let mut todo: Vec<Value> = vec![manifest.get("config").cloned().ok_or("manifest has no config")?];
+    if let Some(ls) = manifest.get("layers").and_then(|l| l.as_array()) {
+        todo.extend(ls.iter().cloned());
+    }
+    let blobs = std::path::Path::new(models_dir_str()).join("blobs");
+    std::fs::create_dir_all(&blobs).map_err(|e| e.to_string())?;
+    for layer in todo {
+        let digest = layer.get("digest").and_then(|d| d.as_str()).ok_or("layer has no digest")?.to_string();
+        let size = layer.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
+        let dst = blob_path(&digest);
+        let label = format!("pulling {}", &digest.split(':').nth(1).unwrap_or("")[..12.min(digest.split(':').nth(1).unwrap_or("").len())]);
+        if std::fs::metadata(&dst).map(|m| m.is_file() && m.len() == size).unwrap_or(false) {
+            say!(json!({"status": label, "digest": digest, "total": size, "completed": size}));
+            continue;
+        }
+        let part = std::path::PathBuf::from(format!("{}-partial", dst.display()));
+        let mut have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        let mut hasher = Sha256::new();
+        if have > 0 {
+            let mut f = File::open(&part).map_err(|e| e.to_string())?;
+            let mut buf = vec![0u8; 1 << 20];
+            loop {
+                let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+        }
+        let mut req = ag.get(&format!("{}/blobs/{}", base, digest));
+        if have > 0 {
+            req = req.set("Range", &format!("bytes={}-", have));
+        }
+        let resp = match req.call() {
+            Ok(r) => r,
+            Err(ureq::Error::Status(416, _)) => {
+                let _ = std::fs::remove_file(&part);
+                return Err("bad partial file, retry".into());
+            }
+            Err(ureq::Error::Status(c, _)) => return Err(format!("pull blob: HTTP {}", c)),
+            Err(e) => return Err(format!("pull blob: {}", e)),
+        };
+        if have > 0 && resp.status() != 206 {
+            have = 0;
+            hasher = Sha256::new();
+        }
+        let mut done = have;
+        let mut last = Instant::now() - Duration::from_secs(10);
+        let mut out = if have > 0 { OpenOptions::new().append(true).open(&part) } else { File::create(&part) }.map_err(|e| e.to_string())?;
+        let mut rd = resp.into_reader();
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            let n = rd.read(&mut buf).map_err(|e| format!("pull blob: {}", e))?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            hasher.update(&buf[..n]);
+            done += n as u64;
+            if last.elapsed() > Duration::from_millis(250) {
+                say!(json!({"status": label, "digest": digest, "total": size, "completed": done}));
+                last = Instant::now();
+            }
+        }
+        drop(out);
+        say!(json!({"status": label, "digest": digest, "total": size, "completed": done}));
+        say!(json!({"status": "verifying sha256 digest"}));
+        if format!("sha256:{}", hex(&hasher.finalize())) != digest {
+            let _ = std::fs::remove_file(&part);
+            return Err(format!("digest mismatch for {}, please retry", digest));
+        }
+        std::fs::rename(&part, &dst).map_err(|e| e.to_string())?;
+    }
+    say!(json!({"status": "writing manifest"}));
+    let mp = name.manifest_path();
+    if let Some(p) = mp.parent() {
+        std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&mp, &manifest_raw).map_err(|e| e.to_string())?;
+    say!(json!({"status": "success"}));
+    Ok(())
+}
+
+fn models_dir_str() -> &'static str {
+    crate::util::models_dir()
+}

@@ -1,0 +1,19 @@
+[package]
+name = "allmice"
+version = "0.2.0"
+edition = "2021"
+description = "Ollama-compatible CLI and daemon on top of llmice.cpp (llmice-server)"
+license = "MIT"
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

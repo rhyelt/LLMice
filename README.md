@@ -44,11 +44,12 @@ Tuned on an i5-7300U (2 cores, AVX2, no VNNI/AVX-512). All numbers are from `ben
 
 ## allmice: Ollama-compatible CLI and daemon
 
-`allmice/allmice` is a single-file Python 3 program (stdlib only) that replaces `ollama`, with the llmice engine underneath.
+`allmice` is a Rust program (`allmice/`, a few thousand lines, no async runtime) that replaces `ollama`, with the llmice engine underneath. Build it with `cargo build --release` inside `allmice/`; the binary is `allmice/target/release/allmice`.
 
 ```sh
 cmake -B build -DGGML_NATIVE=ON -DCMAKE_BUILD_TYPE=Release && cmake --build build -j --target llama-server
-ln -s "$PWD/allmice/allmice" ~/.local/bin/allmice      # optional
+(cd allmice && cargo build --release)
+ln -s "$PWD/allmice/target/release/allmice" ~/.local/bin/allmice      # optional
 allmice serve                                          # same default port as Ollama: 127.0.0.1:11434
 allmice run qwen3.5:4b "hello"                         # also: pull list ps stop show rm cp create (Modelfile)
 ```
