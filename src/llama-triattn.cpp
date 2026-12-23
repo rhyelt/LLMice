@@ -21,6 +21,29 @@
 // the statistics are only trusted after this many (decayed) queries
 static constexpr double TRIATTN_MIN_WEIGHT = 32.0;
 
+// dot product with eight independent lanes, which the compiler turns into vector code without -ffast-math; on x86-64
+// Linux the function is compiled twice and the AVX2 version is picked at run time
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__) && defined(__linux__) && defined(__GLIBC__)
+#    define TRIATTN_CLONES __attribute__((target_clones("arch=haswell", "default")))
+#else
+#    define TRIATTN_CLONES
+#endif
+
+TRIATTN_CLONES static float triattn_dot(const float * a, const float * b, int32_t n) {
+    float acc[8] = {};
+    int32_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        for (int j = 0; j < 8; ++j) {
+            acc[j] += a[i + j] * b[i + j];
+        }
+    }
+    float s = ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]));
+    for (; i < n; ++i) {
+        s += a[i] * b[i];
+    }
+    return s;
+}
+
 struct llama_triattn_params llama_triattn_default_params(void) {
     llama_triattn_params p = {};
     p.budget        = 0;
@@ -78,20 +101,21 @@ void llama_triattn::tap(void * user_data, const ggml_tensor * rope) {
     static_cast<llama_triattn *>(user_data)->observe(atoi(name + 5), rope);
 }
 
-// looked up through the backend registry, so it also works when the CPU backend is a loadable module
-static void set_rope_tap(ggml_cpu_rope_tap_t fn, void * user_data) {
-    ggml_backend_reg_t reg = ggml_backend_reg_by_name("CPU");
-    if (reg == nullptr) {
-        return;
+// looked up through the backend registry (so it also works when the CPU backend is a loadable module), once per object
+void llama_triattn::set_tap_to(ggml_cpu_rope_tap_t fn, void * user_data) {
+    if (!set_tap_resolved) {
+        set_tap_resolved = true;
+        if (ggml_backend_reg_t reg = ggml_backend_reg_by_name("CPU")) {
+            set_tap = (set_tap_fn) ggml_backend_reg_get_proc_address(reg, "ggml_cpu_set_rope_tap");
+        }
     }
-    auto * set = (void (*)(ggml_cpu_rope_tap_t, void *)) ggml_backend_reg_get_proc_address(reg, "ggml_cpu_set_rope_tap");
-    if (set != nullptr) {
-        set(fn, user_data);
+    if (set_tap != nullptr) {
+        set_tap(fn, user_data);
     }
 }
 
-void llama_triattn::install()   { set_rope_tap(&llama_triattn::tap, this); }
-void llama_triattn::uninstall() { set_rope_tap(nullptr, nullptr); }
+void llama_triattn::install()   { set_tap_to(&llama_triattn::tap, this); }
+void llama_triattn::uninstall() { set_tap_to(nullptr, nullptr); }
 
 void llama_triattn::observe(int il, const ggml_tensor * rope) {
     if (il < 0 || (size_t) il >= layers.size()) {
@@ -190,7 +214,7 @@ void llama_triattn::observe(int il, const ggml_tensor * rope) {
 //
 // the virtual query: E[q] rotated to the next position and averaged over future offsets, through the model's own RoPE
 //
-bool llama_triattn::virtual_query(int il, int32_t pos_q, std::vector<float> & out, std::vector<float> & coef) const {
+bool llama_triattn::virtual_query(int il, int32_t pos_q, ggml_backend_t be, std::vector<float> & out, std::vector<float> & coef) const {
     const layer_stats & L = layers[il];
     if (!L.seen || L.bad || L.weight < TRIATTN_MIN_WEIGHT) {
         return false;
@@ -211,11 +235,6 @@ bool llama_triattn::virtual_query(int il, int32_t pos_q, std::vector<float> & ou
     };
     ggml_context * ctx = ggml_init(ip);
     if (ctx == nullptr) {
-        return false;
-    }
-    ggml_backend_t be = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
-    if (be == nullptr) {
-        ggml_free(ctx);
         return false;
     }
 
@@ -260,7 +279,6 @@ bool llama_triattn::virtual_query(int il, int32_t pos_q, std::vector<float> & ou
 
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
     if (buf == nullptr) {
-        ggml_backend_free(be);
         ggml_free(ctx);
         return false;
     }
@@ -282,7 +300,6 @@ bool llama_triattn::virtual_query(int il, int32_t pos_q, std::vector<float> & ou
         ggml_backend_tensor_get(r, res.data(), 0, ggml_nbytes(r));
     }
     ggml_backend_buffer_free(buf);
-    ggml_backend_free(be);
     if (st != GGML_STATUS_SUCCESS) {
         ggml_free(ctx);
         return false;
@@ -315,6 +332,12 @@ int32_t llama_triattn::compress(llama_memory_i * mem, llama_seq_id seq_id) {
 
     const llama_kv_cells & cells = kv->get_cells(seq_id);
 
+    // called after every decode: answer "nothing to do" without scanning and sorting the whole cache (used cells of all
+    // sequences of the stream is an upper bound of this sequence's tokens)
+    if ((int64_t) cells.get_used() <= (int64_t) params.budget + std::max(0, params.interval)) {
+        return 0;
+    }
+
     struct entry { llama_pos pos; uint32_t cell; };
     std::vector<entry> toks;
     for (uint32_t i = 0; i < cells.size(); ++i) {
@@ -341,6 +364,8 @@ int32_t llama_triattn::compress(llama_memory_i * mem, llama_seq_id seq_id) {
         return 0;
     }
 
+    const int64_t t_start = ggml_time_us();
+
     // score the candidates; higher = keep
     std::vector<float> score(n_cand, 0.0f);
     bool scored = false;
@@ -364,7 +389,18 @@ int32_t llama_triattn::compress(llama_memory_i * mem, llama_seq_id seq_id) {
         std::vector<int> used(best.size(), 0);
 
         auto work = [&](int tid) {
-            std::vector<float> Q, coef, kf, kn, s;
+            // the RoPE graph of virtual_query is tiny: one thread each, no thread pool of its own per layer
+            ggml_backend_t be = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+            if (be == nullptr) {
+                return;
+            }
+            if (ggml_backend_is_cpu(be)) {
+                ggml_backend_cpu_set_n_threads(be, 1);
+            }
+            constexpr int32_t BLOCK = 512; // candidate rows converted to float at a time: bounded memory at any context length
+            std::vector<float> Q, coef, kb, kn, S;
+            std::vector<uint8_t> raw;
+            std::vector<double> mu, m2;
             for (size_t li = tid; li < ids.size(); li += best.size()) {
                 const int il = (int) ids[li];
                 const layer_stats & L = layers[il];
@@ -373,7 +409,7 @@ int32_t llama_triattn::compress(llama_memory_i * mem, llama_seq_id seq_id) {
                 if (!L.seen || L.d != d || L.n_head != n_head || n_kv <= 0 || n_head % n_kv != 0) {
                     continue;
                 }
-                if (!virtual_query(il, pos_q, Q, coef)) {
+                if (!virtual_query(il, pos_q, be, Q, coef)) {
                     continue;
                 }
                 const int32_t G = n_head / n_kv, half = L.n_dims / 2;
@@ -383,73 +419,80 @@ int32_t llama_triattn::compress(llama_memory_i * mem, llama_seq_id seq_id) {
                 const size_t row_f = (size_t) n_kv * d;
                 const bool host = K->buffer != nullptr && ggml_backend_buffer_is_host(K->buffer);
                 const ggml_type_traits * tr = ggml_get_type_traits(K->type);
+                raw.resize(host ? 0 : row_bytes);
 
-                // K rows of the candidates, as float
-                kf.resize((size_t) n_cand * row_f);
-                std::vector<uint8_t> raw(row_bytes);
-                for (int32_t c = 0; c < n_cand; ++c) {
-                    const size_t off = (size_t) stream * K->nb[2] + (size_t) toks[lo + c].cell * K->nb[1];
-                    const void * src;
-                    if (host) {
-                        src = (const char *) K->data + off;
-                    } else {
-                        ggml_backend_tensor_get(K, raw.data(), off, row_bytes);
-                        src = raw.data();
+                // raw score of every candidate for every query head, then one z-score pass per head
+                S.resize((size_t) n_head * n_cand);
+                mu.assign(n_head, 0.0);
+                m2.assign(n_head, 0.0);
+                for (int32_t c0 = 0; c0 < n_cand; c0 += BLOCK) {
+                    const int32_t nb = std::min(BLOCK, n_cand - c0);
+                    kb.resize((size_t) nb * row_f);
+                    for (int32_t c = 0; c < nb; ++c) {
+                        const size_t off = (size_t) stream * K->nb[2] + (size_t) toks[lo + c0 + c].cell * K->nb[1];
+                        const void * src;
+                        if (host) {
+                            src = (const char *) K->data + off;
+                        } else {
+                            ggml_backend_tensor_get(K, raw.data(), off, row_bytes);
+                            src = raw.data();
+                        }
+                        float * dst = kb.data() + (size_t) c * row_f;
+                        if (K->type == GGML_TYPE_F32) {
+                            memcpy(dst, src, row_f * sizeof(float));
+                        } else if (tr != nullptr && tr->to_float != nullptr) {
+                            tr->to_float(src, dst, (int64_t) row_f);
+                        } else {
+                            std::fill(dst, dst + row_f, 0.0f);
+                        }
                     }
-                    float * dst = kf.data() + (size_t) c * row_f;
-                    if (K->type == GGML_TYPE_F32) {
-                        memcpy(dst, src, row_f * sizeof(float));
-                    } else if (tr != nullptr && tr->to_float != nullptr) {
-                        tr->to_float(src, dst, (int64_t) row_f);
-                    } else {
-                        std::fill(dst, dst + row_f, 0.0f);
+                    for (int32_t g = 0; g < n_kv; ++g) {
+                        if (lambda != 0.0f) {
+                            kn.resize((size_t) nb * half);
+                            for (int32_t c = 0; c < nb; ++c) {
+                                const float * k = kb.data() + (size_t) c * row_f + (size_t) g * d;
+                                for (int32_t f = 0; f < half; ++f) {
+                                    const int32_t i0 = L.neox ? f : 2 * f;
+                                    const int32_t i1 = L.neox ? f + half : 2 * f + 1;
+                                    kn[(size_t) c * half + f] = std::sqrt(k[i0] * k[i0] + k[i1] * k[i1]);
+                                }
+                            }
+                        }
+                        for (int32_t gi = 0; gi < G; ++gi) {
+                            const int32_t h = g * G + gi;
+                            const float * q  = Q.data() + (size_t) h * d;
+                            const float * cf = coef.data() + (size_t) h * half;
+                            float * Sh = S.data() + (size_t) h * n_cand + c0;
+                            double a = 0.0, b = 0.0;
+                            for (int32_t c = 0; c < nb; ++c) {
+                                float acc = triattn_dot(q, kb.data() + (size_t) c * row_f + (size_t) g * d, d);
+                                if (lambda != 0.0f) {
+                                    acc += lambda * triattn_dot(cf, kn.data() + (size_t) c * half, half);
+                                }
+                                Sh[c] = acc;
+                                a += acc;
+                                b += (double) acc * acc;
+                            }
+                            mu[h] += a;
+                            m2[h] += b;
+                        }
                     }
                 }
-
-                s.resize(n_cand);
-                kn.resize((size_t) n_cand * half);
-                for (int32_t g = 0; g < n_kv; ++g) {
-                    if (lambda != 0.0f) {
-                        for (int32_t c = 0; c < n_cand; ++c) {
-                            const float * k = kf.data() + (size_t) c * row_f + (size_t) g * d;
-                            for (int32_t f = 0; f < half; ++f) {
-                                const int32_t i0 = L.neox ? f : 2 * f;
-                                const int32_t i1 = L.neox ? f + half : 2 * f + 1;
-                                kn[(size_t) c * half + f] = std::sqrt(k[i0] * k[i0] + k[i1] * k[i1]);
-                            }
-                        }
+                std::vector<float> & bt = best[tid];
+                for (int32_t h = 0; h < n_head; ++h) {
+                    const double m   = mu[h] / n_cand;
+                    const double var = std::max(1e-12, m2[h] / n_cand - m * m);
+                    const float inv = (float) (1.0 / std::sqrt(var));
+                    const float mf  = (float) m;
+                    const float * Sh = S.data() + (size_t) h * n_cand;
+                    for (int32_t c = 0; c < n_cand; ++c) {
+                        const float z = (Sh[c] - mf) * inv;
+                        if (z > bt[c]) { bt[c] = z; }
                     }
-                    for (int32_t gi = 0; gi < G; ++gi) {
-                        const int32_t h = g * G + gi;
-                        const float * q  = Q.data() + (size_t) h * d;
-                        const float * cf = coef.data() + (size_t) h * half;
-                        double mu = 0.0, m2 = 0.0;
-                        for (int32_t c = 0; c < n_cand; ++c) {
-                            const float * k = kf.data() + (size_t) c * row_f + (size_t) g * d;
-                            float acc = 0.0f;
-                            for (int32_t i = 0; i < d; ++i) { acc += q[i] * k[i]; }
-                            if (lambda != 0.0f) {
-                                const float * kb = kn.data() + (size_t) c * half;
-                                float an = 0.0f;
-                                for (int32_t f = 0; f < half; ++f) { an += cf[f] * kb[f]; }
-                                acc += lambda * an;
-                            }
-                            s[c] = acc;
-                            mu += acc;
-                            m2 += (double) acc * acc;
-                        }
-                        mu /= n_cand;
-                        const double var = std::max(1e-12, m2 / n_cand - mu * mu);
-                        const float inv = (float) (1.0 / std::sqrt(var));
-                        std::vector<float> & b = best[tid];
-                        for (int32_t c = 0; c < n_cand; ++c) {
-                            const float z = ((float) s[c] - (float) mu) * inv;
-                            if (z > b[c]) { b[c] = z; }
-                        }
-                        used[tid] = 1;
-                    }
+                    used[tid] = 1;
                 }
             }
+            ggml_backend_free(be);
         };
 
         if (best.size() > 1) {
@@ -501,6 +544,6 @@ int32_t llama_triattn::compress(llama_memory_i * mem, llama_seq_id seq_id) {
 
     n_rounds++;
     evicted_total += n_ev;
-    LLAMA_LOG_DEBUG("%s: seq %d: %d -> %d tokens (evicted %d, pos_q %d)\n", __func__, (int) seq_id, n, n - n_ev, n_ev, (int) toks.back().pos + 1);
+    LLAMA_LOG_DEBUG("%s: seq %d: %d -> %d tokens (evicted %d, pos_q %d) in %.1f ms\n", __func__, (int) seq_id, n, n - n_ev, n_ev, (int) toks.back().pos + 1, (ggml_time_us() - t_start) / 1000.0);
     return n_ev;
 }

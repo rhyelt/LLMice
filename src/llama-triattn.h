@@ -11,6 +11,9 @@
 
 #include "llama.h"
 
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+
 #include <cstdint>
 #include <vector>
 
@@ -32,6 +35,14 @@ public:
     // the observer of the CPU RoPE op; installed around a graph compute
     void install();
     void uninstall();
+
+private:
+    using set_tap_fn = void (*)(ggml_cpu_rope_tap_t, void *);
+    set_tap_fn set_tap = nullptr; // resolved once, not looked up in the backend registry at every graph compute
+    bool       set_tap_resolved = false;
+    void       set_tap_to(ggml_cpu_rope_tap_t fn, void * user_data);
+
+public:
 
     // evict tokens of seq_id down to the budget; returns the number evicted (0 if under the limit)
     int32_t compress(llama_memory_i * mem, llama_seq_id seq_id);
@@ -57,7 +68,8 @@ private:
     void observe(int il, const ggml_tensor * rope);
 
     // virtual query of every head of layer il, [n_head * d]; empty if the layer has no usable statistics
-    bool virtual_query(int il, int32_t pos_q, std::vector<float> & out, std::vector<float> & coef) const;
+    // `be` is a CPU backend owned by the caller (one per thread, made once per compression)
+    bool virtual_query(int il, int32_t pos_q, ggml_backend_t be, std::vector<float> & out, std::vector<float> & coef) const;
 
     const llama_model & model;
     llama_triattn_params params;
