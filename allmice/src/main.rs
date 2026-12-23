@@ -1,6 +1,8 @@
+mod anthropic;
 mod api;
 mod auth;
 mod cli;
+mod connect;
 mod create;
 mod engine;
 mod gguf;

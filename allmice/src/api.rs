@@ -278,6 +278,8 @@ pub fn route(req: &Req, resp: &mut Resp) -> ApiResult<()> {
         ("POST", "/v1/chat/completions") => v1_proxy(req, resp, "/v1/chat/completions"),
         ("POST", "/v1/completions") => v1_proxy(req, resp, "/v1/completions"),
         ("POST", "/v1/embeddings") => v1_proxy(req, resp, "/v1/embeddings"),
+        ("POST", "/v1/messages") => api_messages(req, resp),
+        ("POST", "/v1/messages/count_tokens") => api_count_tokens(req, resp),
         ("GET", p) if p.starts_with("/v1/models/") => v1_model(resp, &p["/v1/models/".len()..]),
         _ => Err(ApiError::new(404, "404 page not found")),
     }
@@ -886,17 +888,18 @@ fn v1_model(resp: &mut Resp, mid: &str) -> ApiResult<()> {
     resp.send_json(200, &json!({"id": name.short(), "object": "model", "created": mtime_of(&m) as i64, "owned_by": "library"}))
 }
 
-fn v1_proxy(req: &Req, resp: &mut Resp, path: &str) -> ApiResult<()> {
-    let body_in = body_json(req)?;
-    let raw = model_req(&body_in)?;
+/// Everything a chat or completion request needs before it goes to the engine: the model is resolved and loaded
+/// (`ctx` asks for a context size), the model's default sampling options and system layer are applied.
+fn v1_prepare(body_in: &Value, path: &str, ctx: Option<u64>) -> ApiResult<(Lease, Value, bool)> {
+    let raw = model_req(body_in)?;
     let (_n, m, _p) = mgr().resolve(&raw)?;
-    let stream = jbool(&body_in, "stream", false);
+    let stream = jbool(body_in, "stream", false);
     let has_img = body_in
         .get("messages")
         .and_then(|ms| ms.as_array())
         .map(|ms| ms.iter().any(|x| x.get("content").and_then(|c| c.as_array()).map(|parts| parts.iter().any(|p| jstr(p, "type") == Some("image_url"))).unwrap_or(false)))
         .unwrap_or(false);
-    let lease = Lease::new(&raw, None, has_img, Value::Null)?;
+    let lease = Lease::new(&raw, ctx, has_img, Value::Null)?;
     let mut body = body_in.clone();
     body["cache_prompt"] = json!(true);
     for (k, v) in default_options(&m) {
@@ -915,6 +918,12 @@ fn v1_proxy(req: &Req, resp: &mut Resp, path: &str) -> ApiResult<()> {
             body["messages"] = Value::Array(all);
         }
     }
+    Ok((lease, body, stream))
+}
+
+fn v1_proxy(req: &Req, resp: &mut Resp, path: &str) -> ApiResult<()> {
+    let body_in = body_json(req)?;
+    let (lease, body, stream) = v1_prepare(&body_in, path, None)?;
     let r = upstream_json(&lease.e.url(path), &body)?;
     if stream {
         resp.start_stream("text/event-stream")?;
@@ -934,6 +943,64 @@ fn v1_proxy(req: &Req, resp: &mut Resp, path: &str) -> ApiResult<()> {
         r.into_reader().read_to_end(&mut data).map_err(|e| ApiError::new(502, format!("engine read failed: {}", e)))?;
         resp.send(200, "application/json; charset=utf-8", &data)
     }
+}
+
+/// Context size for Anthropic-style requests: coding agents send tens of thousands of tokens of instructions and tool
+/// definitions before the first question, so the default 4096 would reject them.
+fn agent_ctx() -> u64 {
+    env_or(&["ALLMICE_AGENT_CTX"], "32768").parse().unwrap_or(32768)
+}
+
+fn anthropic_error(code: u16, msg: &str) -> Value {
+    let ty = match code {
+        400 => "invalid_request_error",
+        401 => "authentication_error",
+        403 => "permission_error",
+        404 => "not_found_error",
+        413 => "request_too_large",
+        429 => "rate_limit_error",
+        _ => "api_error",
+    };
+    json!({"type": "error", "error": {"type": ty, "message": msg}})
+}
+
+fn api_messages(req: &Req, resp: &mut Resp) -> ApiResult<()> {
+    match messages_inner(req, resp) {
+        Err(e) if e.code != 0 && !resp.started => resp.send_json(e.code, &anthropic_error(e.code, &e.msg)),
+        other => other,
+    }
+}
+
+fn messages_inner(req: &Req, resp: &mut Resp) -> ApiResult<()> {
+    let body_in = body_json(req)?;
+    let model = model_req(&body_in)?;
+    let oa = crate::anthropic::to_openai(&body_in).map_err(|e| ApiError::new(400, e))?;
+    let (lease, body, stream) = v1_prepare(&oa, "/v1/chat/completions", Some(agent_ctx()))?;
+    let r = upstream_json(&lease.e.url("/v1/chat/completions"), &body)?;
+    if !stream {
+        let d = read_json(r)?;
+        return resp.send_json(200, &crate::anthropic::from_openai(&d, &model));
+    }
+    resp.start_stream("text/event-stream")?;
+    let mut st = crate::anthropic::StreamState::new(&model, crate::anthropic::estimate_tokens(&body_in));
+    for e in st.start() {
+        resp.chunk(e.as_bytes())?;
+    }
+    sse_for_each(r, |c| {
+        for e in st.on_chunk(&c) {
+            resp.chunk(e.as_bytes())?;
+        }
+        Ok(())
+    })?;
+    for e in st.finish() {
+        resp.chunk(e.as_bytes())?;
+    }
+    resp.end_stream()
+}
+
+fn api_count_tokens(req: &Req, resp: &mut Resp) -> ApiResult<()> {
+    let body = body_json(req)?;
+    resp.send_json(200, &json!({"input_tokens": crate::anthropic::estimate_tokens(&body)}))
 }
 
 #[cfg(test)]

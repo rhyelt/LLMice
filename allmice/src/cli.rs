@@ -21,6 +21,8 @@ Usage:
   allmice gguf FILE [--tensors]       dump a GGUF file's metadata and tensors
   allmice key new [NAME] | list | rm NAME   local API keys for the server
   allmice tls [new]                   show (or renew) the HTTPS certificate
+  allmice connect opencode|claude|other [--model NAME] [--key KEY] [-- ARGS]
+                                      set up (or launch) a coding tool to use allmice: address, key and model
   allmice run MODEL [PROMPT...]       chat with a model (stdin is used if piped)
   allmice -v | --version
 
@@ -58,6 +60,7 @@ pub fn main(args: Vec<String>) -> i32 {
         "gguf" => crate::gguf::main(rest),
         "key" | "keys" => crate::auth::main(rest),
         "tls" | "cert" => crate::tls::main(rest),
+        "connect" => crate::connect::main(rest),
         "create" => cmd_create(rest),
         "run" => cmd_run(rest),
         "push" => Err("push is not supported by allmice".to_string()),
@@ -125,7 +128,7 @@ fn authed(r: ureq::Request) -> ureq::Request {
 
 /// Make sure a server answers, starting one in the background if this is a local address and none is running. The wait
 /// polls the port every millisecond, so a command that has to start the daemon pays only the daemon's own start-up.
-fn ensure_server() -> Result<(), String> {
+pub fn ensure_server() -> Result<(), String> {
     let addrs = match local_addrs() {
         Some(a) => a,
         None => return Ok(()), // a remote server: the request itself reports whether it is reachable

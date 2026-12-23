@@ -157,6 +157,18 @@ fn add_key(name: &str) -> Result<String, String> {
     Ok(key)
 }
 
+/// A fresh key under `name`, replacing an older one of that name. Only for callers that need the key text to give to a tool.
+pub fn replace_key(name: &str) -> Result<String, String> {
+    let mut keys = load_entries();
+    keys.retain(|k| k.get("name").and_then(|n| n.as_str()) != Some(name));
+    save_entries(&keys)?;
+    add_key(name)
+}
+
+pub fn has_keys() -> bool {
+    !load_entries().is_empty()
+}
+
 pub fn main(args: &[String]) -> Result<(), String> {
     match args.first().map(|s| s.as_str()) {
         Some("new") | Some("create") => {
