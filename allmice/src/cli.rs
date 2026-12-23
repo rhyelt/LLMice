@@ -18,6 +18,7 @@ Usage:
   allmice cp SOURCE DEST              copy a model
   allmice show MODEL [--modelfile|--template|--parameters|--license|--system]
   allmice create MODEL -f Modelfile   create a model
+  allmice gguf FILE [--tensors]       dump a GGUF file's metadata and tensors
   allmice run MODEL [PROMPT...]       chat with a model (stdin is used if piped)
   allmice -v | --version
 
@@ -51,6 +52,7 @@ pub fn main(args: Vec<String>) -> i32 {
         "rm" => cmd_rm(rest),
         "cp" => cmd_cp(rest),
         "show" => cmd_show(rest),
+        "gguf" => crate::gguf::main(rest),
         "create" => cmd_create(rest),
         "run" => cmd_run(rest),
         "push" => Err("push is not supported by allmice".to_string()),

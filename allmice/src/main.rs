@@ -2,6 +2,7 @@ mod api;
 mod cli;
 mod create;
 mod engine;
+mod gguf;
 mod http;
 mod pull;
 mod store;
