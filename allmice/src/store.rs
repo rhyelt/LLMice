@@ -316,7 +316,7 @@ pub fn read_gguf_meta(path: &Path) -> Result<Map<String, Value>, String> {
     })();
     res.map_err(|e| format!("{}: {}", path.display(), e))?;
     let _ = std::fs::create_dir_all(cache_dir());
-    let _ = std::fs::write(&cp, serde_json::to_vec(&Value::Object(meta.clone())).unwrap_or_default());
+    let _ = write_atomic(&cp, &serde_json::to_vec(&Value::Object(meta.clone())).unwrap_or_default());
     Ok(meta)
 }
 

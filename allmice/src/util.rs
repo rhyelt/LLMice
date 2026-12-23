@@ -205,3 +205,53 @@ pub fn jbool(v: &Value, key: &str, default: bool) -> bool {
         Some(other) => !matches!(other, Value::Number(n) if n.as_f64() == Some(0.0)) && !matches!(other, Value::String(s) if s.is_empty()),
     }
 }
+
+fn tmp_sibling(path: &std::path::Path) -> std::path::PathBuf {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    path.with_file_name(format!(".{}.{}.{}.tmp", name, std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))
+}
+
+/// Write a file so that readers see either the old content or the new, never half of it, and a crash cannot leave a
+/// truncated file under the final name.
+pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    let tmp = tmp_sibling(path);
+    let r = std::fs::write(&tmp, data).and_then(|_| std::fs::rename(&tmp, path));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
+/// Copy a file to `dst` with the same guarantee as `write_atomic`.
+pub fn copy_atomic(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    let tmp = tmp_sibling(dst);
+    let r = std::fs::copy(src, &tmp).and_then(|_| std::fs::rename(&tmp, dst));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_write_replaces_and_leaves_no_temp_files() {
+        let d = std::env::temp_dir().join(format!("allmice-test-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("x.json");
+        write_atomic(&f, b"one").unwrap();
+        write_atomic(&f, b"two!").unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"two!");
+        let src = d.join("src.bin");
+        std::fs::write(&src, b"payload").unwrap();
+        copy_atomic(&src, &d.join("dst.bin")).unwrap();
+        assert_eq!(std::fs::read(d.join("dst.bin")).unwrap(), b"payload");
+        assert!(write_atomic(&d.join("no/such/dir/f"), b"x").is_err());
+        let left: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).collect();
+        assert!(left.is_empty(), "temp files left behind");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

@@ -105,8 +105,9 @@ fn put_blob_data(data: &[u8]) -> Result<Value, String> {
     if let Some(p) = dst.parent() {
         std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
     }
-    if !dst.is_file() {
-        std::fs::write(&dst, data).map_err(|e| e.to_string())?;
+    // a file of the wrong size is the leftover of an interrupted write by an older version: replace it
+    if std::fs::metadata(&dst).map(|m| !m.is_file() || m.len() != data.len() as u64).unwrap_or(true) {
+        write_atomic(&dst, data).map_err(|e| e.to_string())?;
     }
     Ok(json!({"digest": digest, "size": data.len()}))
 }
@@ -129,8 +130,8 @@ fn put_blob_file(src: &Path) -> Result<Value, String> {
     if let Some(p) = dst.parent() {
         std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
     }
-    if !dst.is_file() && std::fs::hard_link(src, &dst).is_err() {
-        std::fs::copy(src, &dst).map_err(|e| e.to_string())?;
+    if std::fs::metadata(&dst).map(|m| !m.is_file() || m.len() != size).unwrap_or(true) && std::fs::hard_link(src, &dst).is_err() {
+        copy_atomic(src, &dst).map_err(|e| e.to_string())?;
     }
     Ok(json!({"digest": digest, "size": size}))
 }
@@ -150,7 +151,19 @@ fn replace_layer(layers: &mut Vec<Value>, kind: &str, data: Option<&[u8]>) -> Re
     Ok(())
 }
 
-pub fn create_model(raw: &str, req: &Value, emit: &mut dyn FnMut(Value)) -> Result<(), String> {
+/// A weights or adapter file must start with the GGUF magic: a model request may not be used to copy arbitrary files
+/// (keys, shell history, ...) into the model store.
+fn require_gguf(path: &Path) -> Result<(), String> {
+    let mut magic = [0u8; 4];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).map_err(|e| format!("{}: {}", path.display(), e))?;
+    if &magic != b"GGUF" {
+        return Err(format!("{}: not a GGUF file", path.display()));
+    }
+    Ok(())
+}
+
+/// `local` is true when the request came from this machine; only then may it name files on this machine.
+pub fn create_model(raw: &str, req: &Value, local: bool, emit: &mut dyn FnMut(Value)) -> Result<(), String> {
     let name = ModelName::parse(raw)?;
     let mut spec = match jstr(req, "modelfile").filter(|s| !s.is_empty()) {
         Some(t) => Some(parse_modelfile(t)?),
@@ -180,7 +193,11 @@ pub fn create_model(raw: &str, req: &Value, emit: &mut dyn FnMut(Value)) -> Resu
     emit(json!({"status": "reading model metadata"}));
     let base_path = expanduser(&base_name);
     if Path::new(&base_path).is_file() {
+        if !local {
+            return Err("creating a model from a file path is only allowed for requests from this machine".into());
+        }
         let gp = std::fs::canonicalize(&base_path).map_err(|e| e.to_string())?;
+        require_gguf(&gp)?;
         let meta = read_gguf_meta(&gp)?;
         emit(json!({"status": "creating new layer sha256"}));
         let info = put_blob_file(&gp)?;
@@ -229,8 +246,13 @@ pub fn create_model(raw: &str, req: &Value, emit: &mut dyn FnMut(Value)) -> Resu
         replace_layer(&mut layers, "messages", Some(serde_json::to_string(&spec.messages).unwrap_or_default().as_bytes()))?;
     }
     for a in &spec.adapters {
+        if !local {
+            return Err("ADAPTER file paths are only allowed for requests from this machine".into());
+        }
         emit(json!({"status": "creating adapter layer"}));
-        let info = put_blob_file(Path::new(&expanduser(a)))?;
+        let ap = std::fs::canonicalize(expanduser(a)).map_err(|e| format!("{}: {}", a, e))?;
+        require_gguf(&ap)?;
+        let info = put_blob_file(&ap)?;
         layers.push(with_media(info, "application/vnd.ollama.image.adapter"));
     }
     if !spec.params.is_empty() {
@@ -255,7 +277,7 @@ pub fn create_model(raw: &str, req: &Value, emit: &mut dyn FnMut(Value)) -> Resu
     if let Some(p) = mp.parent() {
         std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
     }
-    std::fs::write(&mp, serde_json::to_string(&manifest).unwrap_or_default()).map_err(|e| e.to_string())?;
+    write_atomic(&mp, serde_json::to_string(&manifest).unwrap_or_default().as_bytes()).map_err(|e| e.to_string())?;
     emit(json!({"status": "success"}));
     Ok(())
 }

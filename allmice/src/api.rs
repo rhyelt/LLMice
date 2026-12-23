@@ -770,7 +770,7 @@ fn api_copy(req: &Req, resp: &mut Resp) -> ApiResult<()> {
     if let Some(p) = dst.manifest_path().parent() {
         std::fs::create_dir_all(p).map_err(|e| ApiError::new(500, e.to_string()))?;
     }
-    std::fs::copy(src.manifest_path(), dst.manifest_path()).map_err(|e| ApiError::new(500, e.to_string()))?;
+    copy_atomic(&src.manifest_path(), &dst.manifest_path()).map_err(|e| ApiError::new(500, e.to_string()))?;
     resp.send_empty()
 }
 
@@ -821,7 +821,7 @@ fn api_create(req: &Req, resp: &mut Resp) -> ApiResult<()> {
     let raw = model_or_name(&body).ok_or_else(|| ApiError::new(400, "model is required"))?;
     let stream = jbool(&body, "stream", true);
     let mut events: Vec<Value> = Vec::new();
-    let r = create_model(&raw, &body, &mut |ev| events.push(ev));
+    let r = create_model(&raw, &body, req.local, &mut |ev| events.push(ev));
     if let Err(msg) = r {
         if stream {
             resp.start_stream("application/x-ndjson")?;
@@ -854,12 +854,13 @@ fn v1_models(resp: &mut Resp) -> ApiResult<()> {
 
 fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
-    let mut out = Vec::new();
+    let hexval = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() + 0 && i + 2 <= b.len() - 1 {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hexval(b[i + 1]), hexval(b[i + 2])) {
+                out.push(h * 16 + l);
                 i += 3;
                 continue;
             }
@@ -924,5 +925,23 @@ fn v1_proxy(req: &Req, resp: &mut Resp, path: &str) -> ApiResult<()> {
         let mut data = Vec::new();
         r.into_reader().read_to_end(&mut data).map_err(|e| ApiError::new(502, format!("engine read failed: {}", e)))?;
         resp.send(200, "application/json; charset=utf-8", &data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_decode_never_panics_and_decodes() {
+        assert_eq!(percent_decode("a%2Fb"), "a/b");
+        assert_eq!(percent_decode("%41%42"), "AB");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%"), "%");
+        assert_eq!(percent_decode("%zz"), "%zz");
+        assert_eq!(percent_decode("%a€"), "%a€");
+        assert_eq!(percent_decode("€%€€"), "€%€€");
+        assert_eq!(percent_decode("%E2%82%AC"), "€");
+        assert_eq!(percent_decode(""), "");
     }
 }

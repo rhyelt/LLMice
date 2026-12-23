@@ -53,6 +53,7 @@ pub struct Req {
     pub path: String,
     pub body: Vec<u8>,
     pub host: String,
+    pub local: bool, // the peer is on this machine
     pub token: String, // the API key presented, from Authorization: Bearer or X-Api-Key
 }
 
@@ -181,6 +182,7 @@ fn read_request(rd: &mut BufReader<Conn>, out: &mut Conn) -> Option<(Req, bool)>
     let mut close = version == "HTTP/1.0";
     let mut chunked = false;
     let mut expect = false;
+    let mut seen_cl = false;
     let (mut host, mut token) = (String::new(), String::new());
     let mut n_headers = 0;
     loop {
@@ -207,7 +209,17 @@ fn read_request(rd: &mut BufReader<Conn>, out: &mut Conn) -> Option<(Req, bool)>
                         token = t[7..].trim().to_string();
                     }
                 }
-                "content-length" => content_length = v.parse().unwrap_or(0),
+                "content-length" => match v.parse::<usize>() {
+                    // two different lengths, or none that parses, is how request smuggling starts: refuse
+                    Ok(n) if !seen_cl || n == content_length => {
+                        content_length = n;
+                        seen_cl = true;
+                    }
+                    _ => {
+                        let _ = out.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        return None;
+                    }
+                },
                 "connection" => {
                     if v.contains("close") {
                         close = true;
@@ -218,6 +230,9 @@ fn read_request(rd: &mut BufReader<Conn>, out: &mut Conn) -> Option<(Req, bool)>
                 _ => {}
             }
         }
+    }
+    if chunked && seen_cl {
+        close = true; // both given: the chunks win, and the connection is not reused
     }
     if expect {
         out.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").ok()?;
@@ -262,7 +277,7 @@ fn read_request(rd: &mut BufReader<Conn>, out: &mut Conn) -> Option<(Req, bool)>
     let path = target.split('?').next().unwrap_or("/");
     let path = path.trim_end_matches('/');
     let path = if path.is_empty() { "/" } else { path };
-    Some((Req { method, path: path.to_string(), body, host, token }, close))
+    Some((Req { method, path: path.to_string(), body, host, local: false, token }, close))
 }
 
 /// Open connections, one thread each. A flood of idle sockets must not exhaust threads or memory.
@@ -309,10 +324,10 @@ fn handle_conn(stream: TcpStream, tls: Option<Arc<rustls::ServerConfig>>, handle
         }
         Conn(Arc::new(Mutex::new(Inner::Plain(stream))))
     };
-    serve_requests(conn, handler);
+    serve_requests(conn, local_peer, handler);
 }
 
-fn serve_requests(conn: Conn, handler: fn(&Req, &mut Resp) -> ApiResult<()>) {
+fn serve_requests(conn: Conn, local_peer: bool, handler: fn(&Req, &mut Resp) -> ApiResult<()>) {
     struct CloseOnDrop(Conn);
     impl Drop for CloseOnDrop {
         fn drop(&mut self) {
@@ -323,13 +338,16 @@ fn serve_requests(conn: Conn, handler: fn(&Req, &mut Resp) -> ApiResult<()>) {
     let mut out = conn.clone();
     let mut rd = BufReader::new(conn);
     loop {
-        let (req, close) = match read_request(&mut rd, &mut out) {
+        let (mut req, close) = match read_request(&mut rd, &mut out) {
             Some(x) => x,
             None => return,
         };
+        req.local = local_peer;
         let wstream = out.clone();
         let mut resp = Resp { stream: wstream, head_only: req.method == "HEAD", started: false, chunked: false };
-        match handler(&req, &mut resp) {
+        // a bug in one handler must answer 500 and keep the daemon (and every loaded model) alive
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(&req, &mut resp))).unwrap_or_else(|_| Err(ApiError::new(500, "internal error")));
+        match res {
             Ok(()) => {}
             Err(e) if e.code == 0 => return,
             Err(e) => {

@@ -1,5 +1,6 @@
 //! Registry client: pull a model (manifest, config and layers) with resume and sha256 verification.
 use crate::store::*;
+use crate::util::write_atomic;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
@@ -132,7 +133,7 @@ pub fn pull_model(raw_name: &str, emit: &mut dyn FnMut(Value) -> bool) -> Result
     if let Some(p) = mp.parent() {
         std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
     }
-    std::fs::write(&mp, &manifest_raw).map_err(|e| e.to_string())?;
+    write_atomic(&mp, &manifest_raw).map_err(|e| e.to_string())?;
     say!(json!({"status": "success"}));
     Ok(())
 }
