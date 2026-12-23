@@ -8,6 +8,7 @@ use std::fs::File;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Sender};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -294,30 +295,56 @@ impl Engine {
 // ----------------------------------------------------------------------------------------------------------------------
 pub struct Manager {
     engines: Mutex<HashMap<String, Arc<Engine>>>,
+    /// Loading a model is serialised (two loads at once would compete for RAM and the disk), but only loads wait here:
+    /// requests for models that are already loaded, `ps` and `release` use the map lock, which is never held while an
+    /// engine starts or stops.
+    load_gate: Mutex<()>,
     pub default_keep: f64,
 }
 
-type Guard<'a> = std::sync::MutexGuard<'a, HashMap<String, Arc<Engine>>>;
+type Map = HashMap<String, Arc<Engine>>;
+
+/// Seconds without requests and without loaded models before the on-demand daemon exits (ALLMICE_DAEMON_IDLE, 0 = never).
+fn daemon_idle_secs() -> f64 {
+    env_or(&["ALLMICE_DAEMON_IDLE"], "600").parse::<f64>().unwrap_or(600.0)
+}
 
 impl Manager {
     pub fn new() -> &'static Manager {
         let m: &'static Manager = Box::leak(Box::new(Manager {
             engines: Mutex::new(HashMap::new()),
+            load_gate: Mutex::new(()),
             default_keep: parse_duration(&json!(env_or(&["ALLMICE_KEEP_ALIVE", "OLLAMA_KEEP_ALIVE"], "5m")), 300.0),
         }));
+        // the one background thread of the daemon: unloads expired models, handles termination, ends an idle daemon
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(1));
-            let mut g = m.engines.lock().unwrap();
-            let keys: Vec<String> = g.keys().cloned().collect();
-            for k in keys {
-                let e = g[&k].clone();
-                let (busy, expires) = {
-                    let st = e.st.lock().unwrap();
-                    (st.busy, st.expires)
-                };
-                if !e.alive() || (busy == 0 && expires <= now_secs()) {
-                    Manager::unload_locked(&mut g, &k);
-                }
+            if STOP.load(Ordering::SeqCst) {
+                m.stop_all();
+                std::process::exit(0);
+            }
+            let (victims, empty) = {
+                let mut g = m.engines.lock().unwrap();
+                let dead: Vec<String> = g
+                    .iter()
+                    .filter(|(_, e)| {
+                        if !e.alive() {
+                            return true; // alive() takes the state lock itself, so it is called before this function takes it
+                        }
+                        let st = e.st.lock().unwrap();
+                        st.busy == 0 && st.expires <= now_secs()
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                let v: Vec<Arc<Engine>> = dead.iter().filter_map(|k| g.remove(k)).collect();
+                (v, g.is_empty())
+            };
+            for e in victims {
+                e.stop(); // outside the map lock: stopping can take seconds
+            }
+            let idle = daemon_idle_secs();
+            if empty && idle > 0.0 && ACTIVE.load(Ordering::SeqCst) == 0 && now_secs() - LAST_ACTIVITY.load(Ordering::SeqCst) as f64 > idle {
+                std::process::exit(0); // nothing is loaded, so there is nothing to stop; any command starts the daemon again
             }
         });
         m
@@ -352,73 +379,91 @@ impl Manager {
         let mmproj = if need_mmproj { proj.first().and_then(|l| jstr(l, "digest")).map(blob_path) } else { None };
         let lora: Vec<PathBuf> = layers_of(&m, "adapter").iter().filter_map(|l| jstr(l, "digest").map(blob_path)).collect();
 
-        let mut g = self.engines.lock().unwrap();
-        if let Some(e) = g.get(&key).cloned() {
-            if e.alive() && e.ctx == want_ctx && (mmproj.is_none() || e.mmproj.is_some()) && e.embedding == embedding {
-                e.st.lock().unwrap().busy += 1;
-                self.touch(&e, keep);
-                return Ok(e);
-            }
-            Manager::unload_locked(&mut g, &key);
+        let matches = |e: &Arc<Engine>| e.alive() && e.ctx == want_ctx && (mmproj.is_none() || e.mmproj.is_some()) && e.embedding == embedding;
+        let hit = |this: &Manager, g: &Map| -> Option<Arc<Engine>> {
+            let e = g.get(&key).filter(|e| matches(e))?.clone();
+            e.st.lock().unwrap().busy += 1;
+            this.touch(&e, keep);
+            Some(e)
+        };
+        if let Some(e) = hit(self, &self.engines.lock().unwrap()) {
+            return Ok(e);
         }
-        while g.len() >= max_loaded() {
-            let idle: Vec<String> = g.iter().filter(|(_, x)| x.st.lock().unwrap().busy == 0).map(|(k, _)| k.clone()).collect();
-            if idle.is_empty() {
-                break;
+        let _gate = self.load_gate.lock().unwrap();
+        let mut victims: Vec<Arc<Engine>> = Vec::new();
+        {
+            let mut g = self.engines.lock().unwrap();
+            if let Some(e) = hit(self, &g) {
+                return Ok(e); // another request loaded it while this one waited for the gate
             }
-            let victim = idle.into_iter().min_by(|a, b| {
-                let ea = g[a].st.lock().unwrap().expires;
-                let eb = g[b].st.lock().unwrap().expires;
-                ea.partial_cmp(&eb).unwrap_or(std::cmp::Ordering::Equal)
-            });
-            match victim {
-                Some(k) => Manager::unload_locked(&mut g, &k),
-                None => break,
+            if let Some(old) = g.remove(&key) {
+                victims.push(old); // loaded with another context size or without the projector
             }
+            while g.len() >= max_loaded() {
+                let victim = g
+                    .iter()
+                    .filter(|(_, x)| x.st.lock().unwrap().busy == 0)
+                    .min_by(|a, b| {
+                        let ea = a.1.st.lock().unwrap().expires;
+                        let eb = b.1.st.lock().unwrap().expires;
+                        ea.partial_cmp(&eb).unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .map(|(k, _)| k.clone());
+                match victim.and_then(|k| g.remove(&k)) {
+                    Some(v) => victims.push(v),
+                    None => break,
+                }
+            }
+        }
+        for v in victims {
+            v.stop(); // frees the RAM before the new engine starts, without blocking other requests
         }
         let e = Arc::new(Engine::new(&key, path, mmproj, want_ctx, embedding, lora));
         e.start().map_err(|err| ApiError::new(500, err))?;
         e.st.lock().unwrap().busy += 1;
-        g.insert(key, e.clone());
+        self.engines.lock().unwrap().insert(key, e.clone());
         self.touch(&e, keep);
         Ok(e)
     }
 
     pub fn release(&self, e: &Arc<Engine>, keep: &Value) {
-        let mut g = self.engines.lock().unwrap();
-        {
-            let mut st = e.st.lock().unwrap();
-            st.busy = (st.busy - 1).max(0);
-        }
-        if !keep.is_null() {
-            self.touch(e, keep);
-        } else {
-            let ka = e.st.lock().unwrap().keep_alive;
-            if ka == self.default_keep {
-                self.touch(e, &Value::Null);
-            } else {
-                self.touch(e, &json!(ka));
+        let expired_idle = {
+            let mut g = self.engines.lock().unwrap();
+            {
+                let mut st = e.st.lock().unwrap();
+                st.busy = (st.busy - 1).max(0);
             }
-        }
-        let (expired, idle) = {
-            let st = e.st.lock().unwrap();
-            (st.expires <= now_secs(), st.busy == 0)
+            if !keep.is_null() {
+                self.touch(e, keep);
+            } else {
+                let ka = e.st.lock().unwrap().keep_alive;
+                if ka == self.default_keep {
+                    self.touch(e, &Value::Null);
+                } else {
+                    self.touch(e, &json!(ka));
+                }
+            }
+            let (expired, idle) = {
+                let st = e.st.lock().unwrap();
+                (st.expires <= now_secs(), st.busy == 0)
+            };
+            if expired && idle && g.get(&e.name).map(|x| Arc::ptr_eq(x, e)).unwrap_or(false) {
+                g.remove(&e.name)
+            } else {
+                None
+            }
         };
-        if expired && idle {
-            Manager::unload_locked(&mut g, &e.name);
-        }
-    }
-
-    fn unload_locked(g: &mut Guard, key: &str) {
-        if let Some(e) = g.remove(key) {
-            e.stop();
+        if let Some(v) = expired_idle {
+            v.stop();
         }
     }
 
     pub fn unload(&self, raw: &str) {
         if let Ok(n) = ModelName::parse(raw) {
-            let mut g = self.engines.lock().unwrap();
-            Manager::unload_locked(&mut g, &n.short());
+            let v = self.engines.lock().unwrap().remove(&n.short());
+            if let Some(v) = v {
+                v.stop();
+            }
         }
     }
 
@@ -440,10 +485,12 @@ impl Manager {
     }
 
     pub fn stop_all(&self) {
-        let mut g = self.engines.lock().unwrap();
-        let keys: Vec<String> = g.keys().cloned().collect();
-        for k in keys {
-            Manager::unload_locked(&mut g, &k);
+        let all: Vec<Arc<Engine>> = {
+            let mut g = self.engines.lock().unwrap();
+            g.drain().map(|(_, e)| e).collect()
+        };
+        for e in all {
+            e.stop();
         }
     }
 

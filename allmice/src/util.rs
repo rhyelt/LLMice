@@ -255,3 +255,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 }
+
+/// Set when the daemon is asked to end (signal or `allmice quit`).
+pub static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Requests being answered right now, and when the last one began (unix seconds): what an idle daemon waits on.
+pub static ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static LAST_ACTIVITY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub struct ActiveGuard;
+impl ActiveGuard {
+    pub fn new() -> ActiveGuard {
+        ACTIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        LAST_ACTIVITY.store(now_secs() as u64, std::sync::atomic::Ordering::SeqCst);
+        ActiveGuard
+    }
+}
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        LAST_ACTIVITY.store(now_secs() as u64, std::sync::atomic::Ordering::SeqCst);
+        ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}

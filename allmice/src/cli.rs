@@ -1,15 +1,15 @@
-//! Command line: serve, pull, list, ps, stop, rm, cp, show, create, run.
+//! Command line: pull, list, ps, stop, rm, cp, show, create, run, quit. The server is started on demand.
 use crate::api;
 use crate::util::*;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "allmice: Ollama-compatible CLI and server on top of llmice.cpp
 
 Usage:
-  allmice serve                       start the API server (default 127.0.0.1:11434)
+  allmice quit                        stop the background server (any other command starts it on demand)
   allmice pull MODEL                  download a model from the registry
   allmice list                        list models
   allmice ps                          list loaded models
@@ -25,13 +25,12 @@ Usage:
   allmice -v | --version
 
 Environment: ALLMICE_HOST, ALLMICE_MODELS, ALLMICE_CTX, ALLMICE_KEEP_ALIVE, ALLMICE_MAX_LOADED, ALLMICE_THREADS,
-ALLMICE_THREADS_BATCH, ALLMICE_IDLE_DROP, ALLMICE_EXPERT_IDLE, ALLMICE_LAZY, ALLMICE_SPEC, ALLMICE_TRIATTN, ALLMICE_ENGINE.
+ALLMICE_THREADS_BATCH, ALLMICE_DAEMON_IDLE, ALLMICE_IDLE_DROP, ALLMICE_EXPERT_IDLE, ALLMICE_LAZY, ALLMICE_SPEC, ALLMICE_TRIATTN, ALLMICE_ENGINE.
 ";
 
-static STOP: AtomicBool = AtomicBool::new(false);
 
 fn on_term() {
-    STOP.store(true, Ordering::SeqCst);
+    crate::util::STOP.store(true, Ordering::SeqCst);
 }
 
 pub fn main(args: Vec<String>) -> i32 {
@@ -46,7 +45,9 @@ pub fn main(args: Vec<String>) -> i32 {
             println!("allmice version {}", VERSION);
             Ok(())
         }
-        "serve" | "start" => cmd_serve(),
+        "__daemon" => cmd_daemon(),
+        "quit" | "shutdown" => cmd_quit(),
+        "serve" | "start" => Err("allmice serve was removed: any command starts the server when it is needed (stop it with: allmice quit)".to_string()),
         "pull" => cmd_pull(rest),
         "list" | "ls" => cmd_list(),
         "ps" => cmd_ps(),
@@ -77,26 +78,37 @@ pub fn main(args: Vec<String>) -> i32 {
 // ----------------------------------------------------------------------------------------------------------------------
 // server
 // ----------------------------------------------------------------------------------------------------------------------
-fn cmd_serve() -> Result<(), String> {
+/// The background server. Not a user command: any other command starts it when it is needed (see `ensure_server`).
+fn cmd_daemon() -> Result<(), String> {
     let (host, port) = host_port();
+    // bind first: the port opening is what the waiting command is polling for, so nothing else comes before it
     let listener = std::net::TcpListener::bind((host.as_str(), port)).map_err(|e| format!("cannot listen on {}:{}: {}", host, port, e))?;
     crate::auth::LOOPBACK.store(crate::auth::is_loopback_name(&host), std::sync::atomic::Ordering::Relaxed);
-    let mgr = api::init_manager();
+    LAST_ACTIVITY.store(now_secs() as u64, Ordering::SeqCst);
     crate::sys::on_terminate(on_term);
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_millis(200));
-        if STOP.load(Ordering::SeqCst) {
-            mgr.stop_all();
-            std::process::exit(0);
-        }
-    });
-    eprintln!("allmice {} listening on {}:{}", VERSION, host, port);
-    let tls = crate::tls::server_config();
-    if tls.is_some() {
-        eprintln!("HTTPS is on at the same port (certificate: allmice tls); plain HTTP is accepted from this machine only");
-    }
-    crate::http::serve(listener, tls, api::route);
+    api::init_manager();
+    eprintln!("allmice {} listening on {}:{}{}", VERSION, host, port, if crate::tls::enabled() { " (HTTPS and local plain HTTP)" } else { "" });
+    crate::http::serve(listener, api::route);
     Ok(())
+}
+
+/// Where the server is, when it is on this machine; None for a remote ALLMICE_HOST (nothing to start then).
+fn local_addrs() -> Option<Vec<std::net::SocketAddr>> {
+    use std::net::ToSocketAddrs;
+    let (host, port) = host_port();
+    let h = match host.as_str() {
+        "" | "0.0.0.0" => "127.0.0.1".to_string(),
+        "::" => "::1".to_string(),
+        other => other.to_string(),
+    };
+    if !crate::auth::is_loopback_name(&h) {
+        return None;
+    }
+    (h.as_str(), port).to_socket_addrs().ok().map(|a| a.collect())
+}
+
+fn port_open(addrs: &[std::net::SocketAddr]) -> bool {
+    addrs.iter().any(|a| std::net::TcpStream::connect_timeout(a, Duration::from_millis(250)).is_ok())
 }
 
 fn agent(read_secs: u64) -> ureq::Agent {
@@ -111,29 +123,54 @@ fn authed(r: ureq::Request) -> ureq::Request {
     }
 }
 
-fn server_up() -> bool {
-    agent(2).get(&format!("{}/api/version", base_url())).call().is_ok()
-}
-
+/// Make sure a server answers, starting one in the background if this is a local address and none is running. The wait
+/// polls the port every millisecond, so a command that has to start the daemon pays only the daemon's own start-up.
 fn ensure_server() -> Result<(), String> {
-    if server_up() {
+    let addrs = match local_addrs() {
+        Some(a) => a,
+        None => return Ok(()), // a remote server: the request itself reports whether it is reachable
+    };
+    if port_open(&addrs) {
         return Ok(());
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let logdir = std::path::Path::new(cache_dir()).join("logs");
     let _ = std::fs::create_dir_all(&logdir);
-    let log = std::fs::OpenOptions::new().create(true).append(true).open(logdir.join("server.log")).map_err(|e| e.to_string())?;
+    let logfile = logdir.join("server.log");
+    let big = std::fs::metadata(&logfile).map(|m| m.len() > (1 << 20)).unwrap_or(false);
+    let log = std::fs::OpenOptions::new().create(true).write(true).append(!big).truncate(big).open(&logfile).map_err(|e| e.to_string())?;
     let mut c = std::process::Command::new(exe);
-    c.arg("serve").stdin(std::process::Stdio::null()).stdout(log.try_clone().map_err(|e| e.to_string())?).stderr(log);
+    c.arg("__daemon").stdin(std::process::Stdio::null()).stdout(log.try_clone().map_err(|e| e.to_string())?).stderr(log);
     crate::sys::detach(&mut c);
-    c.spawn().map_err(|e| e.to_string())?;
-    for _ in 0..100 {
-        if server_up() {
+    let mut child = c.spawn().map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut exited = false;
+    while Instant::now() < deadline {
+        if port_open(&addrs) {
             return Ok(());
         }
-        std::thread::sleep(Duration::from_millis(100));
+        // a daemon that exits early lost the race to another command's daemon, or could not bind: keep polling the
+        // port for the winner, but do not wait on the dead process
+        if !exited && matches!(child.try_wait(), Ok(Some(_))) {
+            exited = true;
+        }
+        std::thread::sleep(Duration::from_millis(if exited { 20 } else { 1 }));
     }
-    Err(format!("could not start the allmice server (see {})", logdir.join("server.log").display()))
+    Err(format!("could not start the allmice server (see {})", logfile.display()))
+}
+
+/// `allmice quit`: stop the background server (and with it every loaded model). Does not start one.
+fn cmd_quit() -> Result<(), String> {
+    match local_addrs() {
+        Some(a) if !port_open(&a) => {
+            println!("allmice is not running");
+            return Ok(());
+        }
+        _ => {}
+    }
+    post("/api/shutdown", &json!({}), 10)?;
+    println!("allmice stopped");
+    Ok(())
 }
 
 fn err_text(e: ureq::Error) -> String {

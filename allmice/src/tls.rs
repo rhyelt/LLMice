@@ -62,11 +62,19 @@ fn load_cert() -> Result<Vec<CertificateDer<'static>>, String> {
     CertificateDer::pem_file_iter(dir().join("cert.pem")).map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
 
-/// The server configuration, or None when HTTPS is turned off (ALLMICE_TLS=off) or cannot be set up.
-pub fn server_config() -> Option<Arc<ServerConfig>> {
-    if matches!(crate::util::env_first(&["ALLMICE_TLS"]).as_deref(), Some("off" | "0" | "false" | "no")) {
-        return None;
-    }
+/// HTTPS is on unless ALLMICE_TLS=off.
+pub fn enabled() -> bool {
+    !matches!(crate::util::env_first(&["ALLMICE_TLS"]).as_deref(), Some("off" | "0" | "false" | "no"))
+}
+
+/// The server configuration, built when the first HTTPS connection arrives (a daemon that only talks plain HTTP to its
+/// own command line never reads or makes a certificate), or None when it cannot be set up.
+pub fn config() -> Option<Arc<ServerConfig>> {
+    static CFG: std::sync::OnceLock<Option<Arc<ServerConfig>>> = std::sync::OnceLock::new();
+    CFG.get_or_init(|| if enabled() { build_config() } else { None }).clone()
+}
+
+fn build_config() -> Option<Arc<ServerConfig>> {
     let built = (|| -> Result<Arc<ServerConfig>, String> {
         ensure()?;
         let certs = load_cert()?;

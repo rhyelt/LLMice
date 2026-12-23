@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
-/// Set by `serve` when it listens on a loopback address: then the Host header must be a loopback name too, which stops
+/// Set by the daemon when it listens on a loopback address: then the Host header must be a loopback name too, which stops
 /// DNS-rebinding pages from reaching an open API.
 pub static LOOPBACK: AtomicBool = AtomicBool::new(false);
 

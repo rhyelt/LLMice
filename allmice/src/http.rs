@@ -291,7 +291,7 @@ impl Drop for ConnGuard {
     }
 }
 
-fn handle_conn(stream: TcpStream, tls: Option<Arc<rustls::ServerConfig>>, handler: fn(&Req, &mut Resp) -> ApiResult<()>) {
+fn handle_conn(stream: TcpStream, handler: fn(&Req, &mut Resp) -> ApiResult<()>) {
     let _guard = ConnGuard;
     let _ = stream.set_nodelay(true);
     // a client that stops sending (keep-alive left open, half a request) must not hold its thread forever;
@@ -306,7 +306,7 @@ fn handle_conn(stream: TcpStream, tls: Option<Arc<rustls::ServerConfig>>, handle
     }
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(300)));
     let conn = if first[0] == 0x16 {
-        let cfg = match tls {
+        let cfg = match crate::tls::config() {
             Some(c) => c,
             None => return,
         };
@@ -316,7 +316,7 @@ fn handle_conn(stream: TcpStream, tls: Option<Arc<rustls::ServerConfig>>, handle
         };
         Conn(Arc::new(Mutex::new(Inner::Tls(Box::new(rustls::StreamOwned::new(sc, stream))))))
     } else {
-        if tls.is_some() && !local_peer {
+        if crate::tls::enabled() && !local_peer {
             let msg = "Plain HTTP is only accepted from this machine. Use https:// (see: allmice tls).\n";
             let mut s = &stream;
             let _ = s.write_all(format!("HTTP/1.1 426 Upgrade Required\r\nUpgrade: TLS/1.2\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}", msg.len(), msg).as_bytes());
@@ -363,7 +363,7 @@ fn serve_requests(conn: Conn, local_peer: bool, handler: fn(&Req, &mut Resp) -> 
     }
 }
 
-pub fn serve(listener: TcpListener, tls: Option<Arc<rustls::ServerConfig>>, handler: fn(&Req, &mut Resp) -> ApiResult<()>) {
+pub fn serve(listener: TcpListener, handler: fn(&Req, &mut Resp) -> ApiResult<()>) {
     for conn in listener.incoming() {
         if let Ok(mut s) = conn {
             if OPEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= MAX_CONNS {
@@ -371,8 +371,63 @@ pub fn serve(listener: TcpListener, tls: Option<Arc<rustls::ServerConfig>>, hand
                 let _ = s.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                 continue;
             }
-            let cfg = tls.clone();
-            std::thread::spawn(move || handle_conn(s, cfg, handler));
+            std::thread::spawn(move || handle_conn(s, handler));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    fn handler(req: &Req, resp: &mut Resp) -> ApiResult<()> {
+        if req.path == "/boom" {
+            panic!("handler bug");
+        }
+        resp.send(200, "text/plain", format!("ok {}", req.body.len()).as_bytes())
+    }
+
+    fn start() -> std::net::SocketAddr {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = l.local_addr().unwrap();
+        std::thread::spawn(move || serve(l, handler));
+        a
+    }
+
+    fn ask(a: std::net::SocketAddr, req: &[u8]) -> String {
+        let mut s = TcpStream::connect(a).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        s.write_all(req).unwrap();
+        let mut out = Vec::new();
+        let mut buf = [0u8; 512];
+        while let Ok(n) = s.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+            if out.windows(4).any(|w| w == b"\r\n\r\n") && (out.starts_with(b"HTTP/1.1 400") || String::from_utf8_lossy(&out).contains("\r\n\r\nok") || String::from_utf8_lossy(&out).contains("\r\n\r\n{")) {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&out).lines().next().unwrap_or("").to_string() + &String::from_utf8_lossy(&out).split("\r\n\r\n").nth(1).unwrap_or("")
+    }
+
+    #[test]
+    fn a_panicking_handler_answers_500_and_the_server_survives() {
+        let a = start();
+        assert!(ask(a, b"GET /boom HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").starts_with("HTTP/1.1 500"));
+        assert!(ask(a, b"GET /fine HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").starts_with("HTTP/1.1 200"));
+    }
+
+    #[test]
+    fn content_length_must_be_a_single_number() {
+        let a = start();
+        let post = |cl: &str| format!("POST /x HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{}\r\n{{}}", cl);
+        assert!(ask(a, post("Content-Length: 2\r\n").as_bytes()).ends_with("ok 2"));
+        assert!(ask(a, post("Content-Length: 2\r\nContent-Length: 2\r\n").as_bytes()).ends_with("ok 2"));
+        assert!(ask(a, post("Content-Length: 2\r\nContent-Length: 50\r\n").as_bytes()).starts_with("HTTP/1.1 400"));
+        assert!(ask(a, post("Content-Length: abc\r\n").as_bytes()).starts_with("HTTP/1.1 400"));
+        assert!(ask(a, post("Content-Length: -1\r\n").as_bytes()).starts_with("HTTP/1.1 400"));
     }
 }

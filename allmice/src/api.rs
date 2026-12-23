@@ -245,6 +245,7 @@ fn with_stats(mut base: Value, st: Map<String, Value>) -> Value {
 // routing
 // ----------------------------------------------------------------------------------------------------------------------
 pub fn route(req: &Req, resp: &mut Resp) -> ApiResult<()> {
+    let _active = ActiveGuard::new(); // an idle daemon never ends while a request (a long pull, a generation) is running
     if let Err((code, msg)) = crate::auth::check(req) {
         return Err(ApiError::new(code, msg));
     }
@@ -262,6 +263,13 @@ pub fn route(req: &Req, resp: &mut Resp) -> ApiResult<()> {
         ("POST", "/api/embed") => api_embed(req, resp),
         ("POST", "/api/embeddings") => api_embeddings(req, resp),
         ("POST", "/api/pull") => api_pull(req, resp),
+        ("POST", "/api/shutdown") => {
+            if !req.local {
+                return Err(ApiError::new(403, "only this machine may stop the server"));
+            }
+            STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+            resp.send_empty()
+        }
         ("POST", "/api/push") => Err(ApiError::new(501, "push is not supported by allmice")),
         ("POST", "/api/create") => api_create(req, resp),
         ("POST", "/api/copy") => api_copy(req, resp),
