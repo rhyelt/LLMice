@@ -287,7 +287,7 @@ size_t llama_stream::n_streamed_layers() const {
 }
 
 // bytes of RAM this process may fill: what the system has available, or the cgroup limit if that is lower
-static int64_t auto_limit() {
+static int64_t auto_limit(int64_t overhead) {
     int64_t avail = 0;
     if (FILE * f = fopen("/proc/meminfo", "r")) {
         char line[256];
@@ -319,12 +319,13 @@ static int64_t auto_limit() {
     if (avail <= 0) {
         return 0;
     }
-    return avail - avail / 8 - (512 << 20); // the KV cache, compute buffers and the rest of the process
+    // the context's own buffers are known; the rest of the process (code, libraries, server) gets a margin
+    return avail - overhead - (128 << 20) - avail / 64;
 }
 
-std::unique_ptr<llama_stream> llama_stream::create(const llama_model & model, int64_t max_resident) {
+std::unique_ptr<llama_stream> llama_stream::create(const llama_model & model, int64_t max_resident, int64_t overhead) {
     if (max_resident < 0) {
-        max_resident = auto_limit();
+        max_resident = auto_limit(overhead);
     }
     if (max_resident <= 0 || find_set_hook() == nullptr) {
         return nullptr;
@@ -437,6 +438,6 @@ llama_stream::~llama_stream() = default;
 void llama_stream::install() {}
 void llama_stream::uninstall() {}
 size_t llama_stream::n_streamed_layers() const { return 0; }
-std::unique_ptr<llama_stream> llama_stream::create(const llama_model &, int64_t) { return nullptr; }
+std::unique_ptr<llama_stream> llama_stream::create(const llama_model &, int64_t, int64_t) { return nullptr; }
 
 #endif

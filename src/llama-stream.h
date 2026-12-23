@@ -24,9 +24,10 @@ struct llama_model;
 
 class llama_stream {
 public:
-    // max_resident: bytes of weights allowed in RAM. Returns null if the model fits, has no mmap'd weights, or the
-    // platform has no MADV_PAGEOUT.
-    static std::unique_ptr<llama_stream> create(const llama_model & model, int64_t max_resident);
+    // max_resident: bytes of weights allowed in RAM, or < 0 for what the system has available minus `overhead` (the
+    // host memory the context already holds besides the weights: KV cache, compute buffers). Returns null if the
+    // model fits, has no mmap'd weights, or the platform has no MADV_PAGEOUT.
+    static std::unique_ptr<llama_stream> create(const llama_model & model, int64_t max_resident, int64_t overhead = 0);
 
     ~llama_stream();
 

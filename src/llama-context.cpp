@@ -5278,7 +5278,16 @@ int32_t llama_triattn_compress(llama_context * ctx, llama_seq_id seq_id) {
 }
 
 bool llama_stream_init(llama_context * ctx, int64_t max_resident_bytes) {
-    ctx->stream = llama_stream::create(ctx->get_model(), max_resident_bytes);
+    // host memory the context holds besides the weights: what the streaming limit must leave free
+    int64_t overhead = 0;
+    for (const auto & [buft, data] : ctx->memory_breakdown()) {
+        if (ggml_backend_buft_is_host(buft)) {
+            // the compute buffer is sized for the worst-case batch and only the touched part is resident; measured, a quarter
+            // of it is a good estimate (counting all of it kept a third of the layers out of RAM for nothing)
+            overhead += (int64_t) (data.context + data.compute / 4);
+        }
+    }
+    ctx->stream = llama_stream::create(ctx->get_model(), max_resident_bytes, overhead);
     return ctx->stream != nullptr;
 }
 
