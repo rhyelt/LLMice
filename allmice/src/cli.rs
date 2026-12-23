@@ -19,6 +19,7 @@ Usage:
   allmice show MODEL [--modelfile|--template|--parameters|--license|--system]
   allmice create MODEL -f Modelfile   create a model
   allmice gguf FILE [--tensors]       dump a GGUF file's metadata and tensors
+  allmice key new [NAME] | list | rm NAME   local API keys for the server
   allmice run MODEL [PROMPT...]       chat with a model (stdin is used if piped)
   allmice -v | --version
 
@@ -53,6 +54,7 @@ pub fn main(args: Vec<String>) -> i32 {
         "cp" => cmd_cp(rest),
         "show" => cmd_show(rest),
         "gguf" => crate::gguf::main(rest),
+        "key" | "keys" => crate::auth::main(rest),
         "create" => cmd_create(rest),
         "run" => cmd_run(rest),
         "push" => Err("push is not supported by allmice".to_string()),
@@ -76,6 +78,7 @@ pub fn main(args: Vec<String>) -> i32 {
 fn cmd_serve() -> Result<(), String> {
     let (host, port) = host_port();
     let listener = std::net::TcpListener::bind((host.as_str(), port)).map_err(|e| format!("cannot listen on {}:{}: {}", host, port, e))?;
+    crate::auth::LOOPBACK.store(crate::auth::is_loopback_name(&host), std::sync::atomic::Ordering::Relaxed);
     let mgr = api::init_manager();
     crate::sys::on_terminate(on_term);
     std::thread::spawn(move || loop {
@@ -92,6 +95,14 @@ fn cmd_serve() -> Result<(), String> {
 
 fn agent(read_secs: u64) -> ureq::Agent {
     ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(5)).timeout_read(Duration::from_secs(read_secs)).build()
+}
+
+/// Add the CLI's own API key (ALLMICE_API_KEY or the private client.key) to a request.
+fn authed(r: ureq::Request) -> ureq::Request {
+    match crate::auth::client_key() {
+        Some(k) => r.set("Authorization", &format!("Bearer {}", k)),
+        None => r,
+    }
 }
 
 fn server_up() -> bool {
@@ -131,7 +142,7 @@ fn err_text(e: ureq::Error) -> String {
 }
 
 fn post(path: &str, body: &Value, read_secs: u64) -> Result<ureq::Response, String> {
-    agent(read_secs).post(&format!("{}{}", base_url(), path)).set("Content-Type", "application/json").send_string(&body.to_string()).map_err(err_text)
+    authed(agent(read_secs).post(&format!("{}{}", base_url(), path))).set("Content-Type", "application/json").send_string(&body.to_string()).map_err(err_text)
 }
 
 fn post_json(path: &str, body: &Value) -> Result<Value, String> {
@@ -145,7 +156,7 @@ fn post_json(path: &str, body: &Value) -> Result<Value, String> {
 }
 
 fn get_json(path: &str) -> Result<Value, String> {
-    let r = agent(30).get(&format!("{}{}", base_url(), path)).call().map_err(err_text)?;
+    let r = authed(agent(30).get(&format!("{}{}", base_url(), path))).call().map_err(err_text)?;
     let mut s = String::new();
     r.into_reader().read_to_string(&mut s).map_err(|e| e.to_string())?;
     serde_json::from_str(&s).map_err(|e| e.to_string())
@@ -324,7 +335,7 @@ fn cmd_rm(a: &[String]) -> Result<(), String> {
     }
     ensure_server()?;
     for m in a {
-        let r = agent(60).request("DELETE", &format!("{}/api/delete", base_url())).set("Content-Type", "application/json").send_string(&json!({"model": m}).to_string());
+        let r = authed(agent(60).request("DELETE", &format!("{}/api/delete", base_url()))).set("Content-Type", "application/json").send_string(&json!({"model": m}).to_string());
         match r {
             Ok(_) => println!("deleted '{}'", m),
             Err(e) => return Err(err_text(e)),

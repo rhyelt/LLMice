@@ -245,6 +245,9 @@ fn with_stats(mut base: Value, st: Map<String, Value>) -> Value {
 // routing
 // ----------------------------------------------------------------------------------------------------------------------
 pub fn route(req: &Req, resp: &mut Resp) -> ApiResult<()> {
+    if let Err((code, msg)) = crate::auth::check(req) {
+        return Err(ApiError::new(code, msg));
+    }
     let (m, p) = (req.method.as_str(), req.path.as_str());
     match (m, p) {
         ("GET", "/") => resp.send(200, "text/plain; charset=utf-8", b"Allmice is running"),

@@ -47,6 +47,31 @@ pub fn cache_dir() -> String {
     }
 }
 
+/// Directory for settings and secrets (the API key list).
+pub fn config_dir() -> String {
+    #[cfg(windows)]
+    {
+        if let Some(d) = std::env::var_os("APPDATA") {
+            return format!("{}\\allmice", d.to_string_lossy());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(h) = home_dir() {
+            return format!("{}/Library/Application Support/allmice", h);
+        }
+    }
+    if let Some(x) = std::env::var_os("XDG_CONFIG_HOME") {
+        if !x.is_empty() {
+            return format!("{}/allmice", x.to_string_lossy());
+        }
+    }
+    match home_dir() {
+        Some(h) => format!("{}/.config/allmice", h),
+        None => ".allmice-config".to_string(),
+    }
+}
+
 // ----------------------------------------------------------------------------------------------------------------------
 // signals
 // ----------------------------------------------------------------------------------------------------------------------

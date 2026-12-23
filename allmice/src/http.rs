@@ -8,6 +8,8 @@ pub struct Req {
     pub method: String,
     pub path: String,
     pub body: Vec<u8>,
+    pub host: String,
+    pub token: String, // the API key presented, from Authorization: Bearer or X-Api-Key
 }
 
 pub struct Resp {
@@ -135,6 +137,7 @@ fn read_request(rd: &mut BufReader<TcpStream>, out: &mut TcpStream) -> Option<(R
     let mut close = version == "HTTP/1.0";
     let mut chunked = false;
     let mut expect = false;
+    let (mut host, mut token) = (String::new(), String::new());
     let mut n_headers = 0;
     loop {
         line.clear();
@@ -149,9 +152,17 @@ fn read_request(rd: &mut BufReader<TcpStream>, out: &mut TcpStream) -> Option<(R
         if l.is_empty() {
             break;
         }
-        if let Some((k, v)) = l.split_once(':') {
-            let (k, v) = (k.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase());
+        if let Some((k, v_raw)) = l.split_once(':') {
+            let (k, v) = (k.trim().to_ascii_lowercase(), v_raw.trim().to_ascii_lowercase());
             match k.as_str() {
+                "host" => host = v_raw.trim().to_string(),
+                "x-api-key" => token = v_raw.trim().to_string(),
+                "authorization" => {
+                    let t = v_raw.trim();
+                    if t.len() > 7 && t[..7].eq_ignore_ascii_case("bearer ") {
+                        token = t[7..].trim().to_string();
+                    }
+                }
                 "content-length" => content_length = v.parse().unwrap_or(0),
                 "connection" => {
                     if v.contains("close") {
@@ -207,7 +218,7 @@ fn read_request(rd: &mut BufReader<TcpStream>, out: &mut TcpStream) -> Option<(R
     let path = target.split('?').next().unwrap_or("/");
     let path = path.trim_end_matches('/');
     let path = if path.is_empty() { "/" } else { path };
-    Some((Req { method, path: path.to_string(), body }, close))
+    Some((Req { method, path: path.to_string(), body, host, token }, close))
 }
 
 /// Open connections, one thread each. A flood of idle sockets must not exhaust threads or memory.
