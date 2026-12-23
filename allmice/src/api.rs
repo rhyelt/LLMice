@@ -150,7 +150,7 @@ fn from_openai_tool_calls(tcs: &Value) -> Value {
 }
 
 fn upstream_json(url: &str, payload: &Value) -> ApiResult<ureq::Response> {
-    match local_agent(3600).post(url).set("Content-Type", "application/json").send_string(&serde_json::to_string(payload).unwrap_or_default()) {
+    match local_agent(3600).post(url).set("Authorization", &crate::engine::engine_auth()).set("Content-Type", "application/json").send_string(&serde_json::to_string(payload).unwrap_or_default()) {
         Ok(r) => Ok(r),
         Err(ureq::Error::Status(code, resp)) => {
             let mut body = String::new();

@@ -20,6 +20,7 @@ Usage:
   allmice create MODEL -f Modelfile   create a model
   allmice gguf FILE [--tensors]       dump a GGUF file's metadata and tensors
   allmice key new [NAME] | list | rm NAME   local API keys for the server
+  allmice tls [new]                   show (or renew) the HTTPS certificate
   allmice run MODEL [PROMPT...]       chat with a model (stdin is used if piped)
   allmice -v | --version
 
@@ -55,6 +56,7 @@ pub fn main(args: Vec<String>) -> i32 {
         "show" => cmd_show(rest),
         "gguf" => crate::gguf::main(rest),
         "key" | "keys" => crate::auth::main(rest),
+        "tls" | "cert" => crate::tls::main(rest),
         "create" => cmd_create(rest),
         "run" => cmd_run(rest),
         "push" => Err("push is not supported by allmice".to_string()),
@@ -89,7 +91,11 @@ fn cmd_serve() -> Result<(), String> {
         }
     });
     eprintln!("allmice {} listening on {}:{}", VERSION, host, port);
-    crate::http::serve(listener, api::route);
+    let tls = crate::tls::server_config();
+    if tls.is_some() {
+        eprintln!("HTTPS is on at the same port (certificate: allmice tls); plain HTTP is accepted from this machine only");
+    }
+    crate::http::serve(listener, tls, api::route);
     Ok(())
 }
 

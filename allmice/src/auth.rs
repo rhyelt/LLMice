@@ -40,7 +40,7 @@ fn save_entries(keys: &[Value]) -> Result<(), String> {
 }
 
 /// Write a file only the owner can read, through a temporary file so a crash never leaves half a key list.
-fn write_private(path: &PathBuf, data: &[u8]) -> Result<(), String> {
+pub fn write_private(path: &PathBuf, data: &[u8]) -> Result<(), String> {
     use std::io::Write;
     let tmp = path.with_extension("tmp");
     let mut o = std::fs::OpenOptions::new();
@@ -160,7 +160,7 @@ fn add_key(name: &str) -> Result<String, String> {
 pub fn main(args: &[String]) -> Result<(), String> {
     match args.first().map(|s| s.as_str()) {
         Some("new") | Some("create") => {
-            let name = args.get(1).map(|s| s.as_str()).unwrap_or("default");
+            let name = args.get(1).map(|s| s.as_str()).unwrap_or("key");
             if name.is_empty() || name.len() > 64 || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
                 return Err("key names may only use letters, digits and - _ .".into());
             }

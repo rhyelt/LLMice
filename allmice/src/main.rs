@@ -8,6 +8,7 @@ mod http;
 mod pull;
 mod store;
 mod sys;
+mod tls;
 mod util;
 
 fn main() {

@@ -10,6 +10,8 @@ authors = ["Rhyel"]
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 getrandom = "0.2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 
 [target.'cfg(unix)'.dependencies]

@@ -90,6 +90,22 @@ fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).unwrap_or(0)
 }
 
+/// Secret shared by this daemon and the engines it starts, made fresh at every daemon start. The engine refuses requests
+/// without it (LLAMA_API_KEY, passed in the environment because /proc/PID/cmdline is readable by every user), so another
+/// program on this machine cannot talk to an engine's loopback port directly.
+pub fn engine_token() -> &'static str {
+    static T: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let mut b = [0u8; 32];
+        getrandom::getrandom(&mut b).expect("no secure random source for the engine key");
+        crate::store::hex(&b)
+    })
+}
+
+pub fn engine_auth() -> String {
+    format!("Bearer {}", engine_token())
+}
+
 pub fn local_agent(read_secs: u64) -> ureq::Agent {
     ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).timeout_read(Duration::from_secs(read_secs)).build()
 }
@@ -210,7 +226,7 @@ impl Engine {
             cmd.extend(["--lora".into(), self.lora.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>().join(",")]);
         }
         // MoE models: page an expert out of RAM when the router has not picked it for N seconds (untested on real MoE models)
-        let mut envs: Vec<(String, String)> = Vec::new();
+        let mut envs: Vec<(String, String)> = vec![("LLAMA_API_KEY".into(), engine_token().to_string())];
         let expert_idle = env_or(&["ALLMICE_EXPERT_IDLE"], "0");
         if expert_idle.parse::<f64>().map(|v| v > 0.0).unwrap_or(false) {
             envs.push(("LLMICE_EXPERT_IDLE_S".into(), expert_idle));
@@ -418,7 +434,7 @@ impl Manager {
             g.get(&key).filter(|e| e.alive()).map(|e| e.port)
         };
         match port {
-            Some(p) => local_agent(5).post(&format!("http://127.0.0.1:{}/wake", p)).send_bytes(b"").is_ok(),
+            Some(p) => local_agent(5).post(&format!("http://127.0.0.1:{}/wake", p)).set("Authorization", &engine_auth()).send_bytes(b"").is_ok(),
             None => false,
         }
     }

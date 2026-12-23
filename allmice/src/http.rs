@@ -3,6 +3,50 @@ use crate::util::*;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+
+enum Inner {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ServerConnection, TcpStream>>),
+}
+
+/// One client connection, plain or TLS, shared by the request reader and the response writer. Reads and writes never
+/// overlap (a request is read completely before the handler answers), so one lock is enough.
+#[derive(Clone)]
+pub struct Conn(Arc<Mutex<Inner>>);
+
+impl Read for Conn {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match &mut *self.0.lock().unwrap_or_else(|e| e.into_inner()) {
+            Inner::Plain(s) => s.read(buf),
+            Inner::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for Conn {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match &mut *self.0.lock().unwrap_or_else(|e| e.into_inner()) {
+            Inner::Plain(s) => s.write(buf),
+            Inner::Tls(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match &mut *self.0.lock().unwrap_or_else(|e| e.into_inner()) {
+            Inner::Plain(s) => s.flush(),
+            Inner::Tls(s) => s.flush(),
+        }
+    }
+}
+
+impl Conn {
+    fn close(&self) {
+        if let Inner::Tls(s) = &mut *self.0.lock().unwrap_or_else(|e| e.into_inner()) {
+            s.conn.send_close_notify();
+            let _ = s.flush();
+        }
+    }
+}
 
 pub struct Req {
     pub method: String,
@@ -13,7 +57,7 @@ pub struct Req {
 }
 
 pub struct Resp {
-    stream: TcpStream,
+    stream: Conn,
     head_only: bool,
     pub started: bool,
     chunked: bool,
@@ -110,7 +154,7 @@ const MAX_LINE: u64 = 16 * 1024;
 const MAX_HEADERS: usize = 100;
 
 /// One line of at most MAX_LINE bytes; None on end of input, an over-long line or an error.
-fn read_line_capped(rd: &mut BufReader<TcpStream>, line: &mut String) -> Option<usize> {
+fn read_line_capped(rd: &mut BufReader<Conn>, line: &mut String) -> Option<usize> {
     let n = rd.by_ref().take(MAX_LINE).read_line(line).ok()?;
     if n as u64 == MAX_LINE && !line.ends_with('\n') {
         return None;
@@ -118,7 +162,7 @@ fn read_line_capped(rd: &mut BufReader<TcpStream>, line: &mut String) -> Option<
     Some(n)
 }
 
-fn read_request(rd: &mut BufReader<TcpStream>, out: &mut TcpStream) -> Option<(Req, bool)> {
+fn read_request(rd: &mut BufReader<Conn>, out: &mut Conn) -> Option<(Req, bool)> {
     let mut line = String::new();
     loop {
         line.clear();
@@ -232,26 +276,58 @@ impl Drop for ConnGuard {
     }
 }
 
-fn handle_conn(stream: TcpStream, handler: fn(&Req, &mut Resp) -> ApiResult<()>) {
+fn handle_conn(stream: TcpStream, tls: Option<Arc<rustls::ServerConfig>>, handler: fn(&Req, &mut Resp) -> ApiResult<()>) {
     let _guard = ConnGuard;
     let _ = stream.set_nodelay(true);
     // a client that stops sending (keep-alive left open, half a request) must not hold its thread forever;
     // writes are not limited, a model can think for minutes between chunks
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
+    let local_peer = stream.peer_addr().map(|a| a.ip().is_loopback()).unwrap_or(false);
+    // the first byte of a TLS connection is a handshake record (0x16); anything else is plain HTTP
+    let mut first = [0u8; 1];
+    match stream.peek(&mut first) {
+        Ok(1) => {}
+        _ => return,
+    }
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(300)));
-    let mut out = match stream.try_clone() {
-        Ok(s) => s,
-        Err(_) => return,
+    let conn = if first[0] == 0x16 {
+        let cfg = match tls {
+            Some(c) => c,
+            None => return,
+        };
+        let sc = match rustls::ServerConnection::new(cfg) {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        Conn(Arc::new(Mutex::new(Inner::Tls(Box::new(rustls::StreamOwned::new(sc, stream))))))
+    } else {
+        if tls.is_some() && !local_peer {
+            let msg = "Plain HTTP is only accepted from this machine. Use https:// (see: allmice tls).\n";
+            let mut s = &stream;
+            let _ = s.write_all(format!("HTTP/1.1 426 Upgrade Required\r\nUpgrade: TLS/1.2\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}", msg.len(), msg).as_bytes());
+            return;
+        }
+        Conn(Arc::new(Mutex::new(Inner::Plain(stream))))
     };
-    let mut rd = BufReader::new(stream);
+    serve_requests(conn, handler);
+}
+
+fn serve_requests(conn: Conn, handler: fn(&Req, &mut Resp) -> ApiResult<()>) {
+    struct CloseOnDrop(Conn);
+    impl Drop for CloseOnDrop {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let _close = CloseOnDrop(conn.clone());
+    let mut out = conn.clone();
+    let mut rd = BufReader::new(conn);
     loop {
         let (req, close) = match read_request(&mut rd, &mut out) {
             Some(x) => x,
             None => return,
         };
-        let wstream = match out.try_clone() {
-            Ok(s) => s,
-            Err(_) => return,
-        };
+        let wstream = out.clone();
         let mut resp = Resp { stream: wstream, head_only: req.method == "HEAD", started: false, chunked: false };
         match handler(&req, &mut resp) {
             Ok(()) => {}
@@ -269,7 +345,7 @@ fn handle_conn(stream: TcpStream, handler: fn(&Req, &mut Resp) -> ApiResult<()>)
     }
 }
 
-pub fn serve(listener: TcpListener, handler: fn(&Req, &mut Resp) -> ApiResult<()>) {
+pub fn serve(listener: TcpListener, tls: Option<Arc<rustls::ServerConfig>>, handler: fn(&Req, &mut Resp) -> ApiResult<()>) {
     for conn in listener.incoming() {
         if let Ok(mut s) = conn {
             if OPEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= MAX_CONNS {
@@ -277,7 +353,8 @@ pub fn serve(listener: TcpListener, handler: fn(&Req, &mut Resp) -> ApiResult<()
                 let _ = s.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                 continue;
             }
-            std::thread::spawn(move || handle_conn(s, handler));
+            let cfg = tls.clone();
+            std::thread::spawn(move || handle_conn(s, cfg, handler));
         }
     }
 }
