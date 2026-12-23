@@ -3420,6 +3420,14 @@ static void llmice_prof_dump(void) {
     }
 }
 
+static ggml_cpu_node_hook_t g_node_hook      = NULL;
+static void *               g_node_hook_data = NULL;
+
+void ggml_cpu_set_node_hook(ggml_cpu_node_hook_t fn, void * user_data) {
+    g_node_hook_data = user_data;
+    g_node_hook      = fn;
+}
+
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
     struct ggml_threadpool    * tp    = state->threadpool;
@@ -3467,6 +3475,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             if (llmice_prof_on) { atexit(llmice_prof_dump); }
         }
         const int64_t t_prof0 = (llmice_prof_on && state->ith == 0) ? llmice_prof_now() : 0;
+        if (state->ith == 0 && g_node_hook != NULL) {
+            g_node_hook(g_node_hook_data, node);
+        }
         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
         const int prof_op = n_fused > 0 ? GGML_OP_COUNT : (int) node->op;
         if (n_fused > 0) {

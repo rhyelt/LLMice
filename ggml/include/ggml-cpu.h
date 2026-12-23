@@ -130,6 +130,11 @@ extern "C" {
     typedef void (*ggml_cpu_rope_tap_t)(void * user_data, const struct ggml_tensor * rope);
     GGML_BACKEND_API void ggml_cpu_set_rope_tap(ggml_cpu_rope_tap_t fn, void * user_data);
 
+    // llmice: called by the first thread right before each graph node is computed (null = off, one load per node).
+    // The previous node is complete on every thread, so weights it used can be released from here.
+    typedef void (*ggml_cpu_node_hook_t)(void * user_data, const struct ggml_tensor * node);
+    GGML_BACKEND_API void ggml_cpu_set_node_hook(ggml_cpu_node_hook_t fn, void * user_data);
+
     GGML_BACKEND_API void ggml_cpu_init(void);
 
     //

@@ -1398,6 +1398,10 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     pimpl->context.reset(lctx);
 
+    if (params.max_resident_mib != 0) {
+        llama_stream_init(lctx, params.max_resident_mib < 0 ? -1 : (int64_t) params.max_resident_mib << 20);
+    }
+
     if (params.triattn_budget > 0) {
         llama_triattn_params tp = llama_triattn_default_params();
         tp.budget   = params.triattn_budget;

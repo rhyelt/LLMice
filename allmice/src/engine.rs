@@ -213,6 +213,23 @@ impl Engine {
         if tri.parse::<u64>().map(|v| v > 0).unwrap_or(false) && !self.embedding {
             cmd.extend(["--triattn-budget".into(), tri]);
         }
+        // models larger than RAM: keep part of the layers resident, read the rest ahead and release it after use (MoE:
+        // only the selected experts). "auto" uses the available RAM or the cgroup limit and does nothing when the model
+        // fits. ALLMICE_MAX_RESIDENT takes MiB, "auto" or "off".
+        let resident = env_or(&["ALLMICE_MAX_RESIDENT"], "auto");
+        if resident != "off" && resident != "0" && (resident == "auto" || resident.chars().all(|c| c.is_ascii_digit())) {
+            cmd.extend(["--max-resident".into(), resident]);
+        }
+        // dedicated GPUs: llmice-server offloads automatically when it was built with CUDA, HIP, Vulkan, Metal or SYCL;
+        // these two override that (layers on the GPU, e.g. 99 or 0; device list, e.g. CUDA0,CUDA1)
+        let ngl = env_or(&["ALLMICE_GPU_LAYERS"], "");
+        if !ngl.is_empty() && (ngl == "auto" || ngl == "all" || ngl.chars().all(|c| c.is_ascii_digit())) {
+            cmd.extend(["-ngl".into(), ngl]);
+        }
+        let dev = env_or(&["ALLMICE_DEVICE"], "");
+        if !dev.is_empty() && dev.chars().all(|c| c.is_ascii_alphanumeric() || c == ',' || c == '_' || c == '-') {
+            cmd.extend(["--device".into(), dev]);
+        }
         let spec = env_or(&["ALLMICE_SPEC"], "ngram-mod");
         if spec != "none" && !self.embedding {
             cmd.extend(["--spec-type".into(), spec]);

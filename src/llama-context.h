@@ -74,6 +74,7 @@ struct llama_context {
     uint32_t n_seq_max() const;
 
     std::unique_ptr<class llama_triattn> triattn; // KV compression, null when off
+    std::unique_ptr<class llama_stream>  stream;  // weight streaming under a RAM limit, null when off
 
     uint32_t n_threads()       const;
     uint32_t n_threads_batch() const;

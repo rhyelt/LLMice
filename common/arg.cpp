@@ -1721,6 +1721,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_UNIFIED").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_BATCHED, LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_PARALLEL, LLAMA_EXAMPLE_SPECULATIVE}));
     add_opt(common_arg(
+        {"--max-resident"}, "MiB|auto",
+        "llmice: for models larger than RAM, keep at most about this much of the weights resident: part of the layers stay in RAM, the rest are read ahead and released after use; MoE models read only the selected experts. 'auto' uses the available RAM (or the cgroup limit) and does nothing when the model fits (0 = off, default: 0)",
+        [](common_params & params, const std::string & value) {
+            params.max_resident_mib = value == "auto" ? -1 : std::stoll(value);
+        }
+    ).set_env("LLAMA_ARG_MAX_RESIDENT").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_BENCH}));
+    add_opt(common_arg(
         {"--triattn-budget"}, "N",
         "keep at most about N tokens of each sequence in the KV cache by evicting the least useful ones (TriAttention, 0 = off, default: 0)",
         [](common_params & params, int value) {

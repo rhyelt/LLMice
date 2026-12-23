@@ -601,6 +601,8 @@ struct common_params {
     bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
     bool kv_unified        = false; // enable unified KV cache
 
+    int64_t max_resident_mib = 0;    // llmice: stream the weights so that at most this much stays in RAM, 0 = off, -1 = auto
+
     // TriAttention KV compression (see llama_triattn_params)
     int32_t triattn_budget   = 0;    // tokens kept per sequence, 0 = off
     int32_t triattn_interval = 128;  // slack above the budget before a compression

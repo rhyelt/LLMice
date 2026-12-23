@@ -1,5 +1,6 @@
 #include "llama-context.h"
 #include "llama-triattn.h"
+#include "llama-stream.h"
 
 #include "ggml.h"
 #include "llama-arch.h"
@@ -3184,12 +3185,14 @@ ggml_status llama_context::graph_compute(
     copy_experts.reset();
 
     if (triattn) { triattn->install(); }
+    if (stream)  { stream->install(); }
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
 
     if (triattn) { triattn->uninstall(); }
+    if (stream)  { stream->uninstall(); }
 
     // stop polling while the other backends wrap up
     if (tp != nullptr && pause_fn != nullptr && ggml_backend_sched_get_n_splits(sched.get()) > 1) {
@@ -5272,6 +5275,11 @@ int32_t llama_triattn_compress(llama_context * ctx, llama_seq_id seq_id) {
         return -1;
     }
     return ctx->triattn->compress(ctx->get_memory(), seq_id);
+}
+
+bool llama_stream_init(llama_context * ctx, int64_t max_resident_bytes) {
+    ctx->stream = llama_stream::create(ctx->get_model(), max_resident_bytes);
+    return ctx->stream != nullptr;
 }
 
 int64_t llama_triattn_n_evicted(const llama_context * ctx) {

@@ -831,6 +831,11 @@ extern "C" {
     // Compress one sequence now. Returns the number of evicted tokens, or < 0 if unsupported.
     LLAMA_API int32_t llama_triattn_compress(struct llama_context * ctx, llama_seq_id seq_id);
 
+    // llmice: keep at most about max_resident_bytes (< 0: what the system has available) of the mmap'd weights in RAM by streaming the layers (and, for MoE
+    // models, the selected experts) from the file ahead of the compute and releasing them after. Returns false when
+    // not enabled: the weights fit, the model is not memory mapped, or the platform is not Linux.
+    LLAMA_API bool llama_stream_init(struct llama_context * ctx, int64_t max_resident_bytes);
+
     // Number of tokens evicted by this context so far.
     LLAMA_API int64_t llama_triattn_n_evicted(const struct llama_context * ctx);
 
