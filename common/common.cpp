@@ -1241,6 +1241,23 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         return;
     }
 
+    // llmice: the fit pass loads the model's metadata and tokenizer once more just to measure device memory. With no
+    // GPU or accelerator there is only the CPU, which has nothing to split or offload, so skip the extra load.
+    // A user-given context size stays as given; only the automatic shrinking of the default context is lost.
+    {
+        bool has_gpu = false;
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            const auto type = ggml_backend_dev_type(ggml_backend_dev_get(i));
+            if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU || type == GGML_BACKEND_DEVICE_TYPE_ACCEL) {
+                has_gpu = true;
+                break;
+            }
+        }
+        if (!has_gpu) {
+            return;
+        }
+    }
+
     COM_TRC("%s", "fitting params to device memory ...\n");
     COM_TRC("%s", "(for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on)\n");
 
