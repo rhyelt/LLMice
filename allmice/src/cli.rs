@@ -187,8 +187,18 @@ fn err_text(e: ureq::Error) -> String {
     }
 }
 
+/// Run a request; if the connection is refused, the on-demand daemon ended itself between `ensure_server` and now (idle
+/// timeout, `allmice quit` from another terminal): start it again and retry once.
+fn retry_if_down<T>(f: impl Fn() -> Result<T, ureq::Error>) -> Result<T, ureq::Error> {
+    match f() {
+        Err(ureq::Error::Transport(t)) if t.kind() == ureq::ErrorKind::ConnectionFailed && ensure_server().is_ok() => f(),
+        r => r,
+    }
+}
+
 fn post(path: &str, body: &Value, read_secs: u64) -> Result<ureq::Response, String> {
-    authed(agent(read_secs).post(&format!("{}{}", base_url(), path))).set("Content-Type", "application/json").send_string(&body.to_string()).map_err(err_text)
+    let text = body.to_string();
+    retry_if_down(|| authed(agent(read_secs).post(&format!("{}{}", base_url(), path))).set("Content-Type", "application/json").send_string(&text)).map_err(err_text)
 }
 
 fn post_json(path: &str, body: &Value) -> Result<Value, String> {
@@ -202,7 +212,7 @@ fn post_json(path: &str, body: &Value) -> Result<Value, String> {
 }
 
 fn get_json(path: &str) -> Result<Value, String> {
-    let r = authed(agent(30).get(&format!("{}{}", base_url(), path))).call().map_err(err_text)?;
+    let r = retry_if_down(|| authed(agent(30).get(&format!("{}{}", base_url(), path))).call()).map_err(err_text)?;
     let mut s = String::new();
     r.into_reader().read_to_string(&mut s).map_err(|e| e.to_string())?;
     serde_json::from_str(&s).map_err(|e| e.to_string())
@@ -381,7 +391,7 @@ fn cmd_rm(a: &[String]) -> Result<(), String> {
     }
     ensure_server()?;
     for m in a {
-        let r = authed(agent(60).request("DELETE", &format!("{}/api/delete", base_url()))).set("Content-Type", "application/json").send_string(&json!({"model": m}).to_string());
+        let r = retry_if_down(|| authed(agent(60).request("DELETE", &format!("{}/api/delete", base_url()))).set("Content-Type", "application/json").send_string(&json!({"model": m}).to_string()));
         match r {
             Ok(_) => println!("deleted '{}'", m),
             Err(e) => return Err(err_text(e)),

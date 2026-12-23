@@ -205,8 +205,11 @@ fn read_request(rd: &mut BufReader<Conn>, out: &mut Conn) -> Option<(Req, bool)>
                 "x-api-key" => token = v_raw.trim().to_string(),
                 "authorization" => {
                     let t = v_raw.trim();
-                    if t.len() > 7 && t[..7].eq_ignore_ascii_case("bearer ") {
-                        token = t[7..].trim().to_string();
+                    // get(): a multibyte character across byte 7 must not panic
+                    if let (Some(scheme), Some(rest)) = (t.get(..7), t.get(7..)) {
+                        if scheme.eq_ignore_ascii_case("bearer ") {
+                            token = rest.trim().to_string();
+                        }
                     }
                 }
                 "content-length" => match v.parse::<usize>() {
@@ -297,6 +300,8 @@ fn handle_conn(stream: TcpStream, handler: fn(&Req, &mut Resp) -> ApiResult<()>)
     // a client that stops sending (keep-alive left open, half a request) must not hold its thread forever;
     // writes are not limited, a model can think for minutes between chunks
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
+    // a client that stops reading must not pin its handler (and the model it holds loaded) forever
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(120)));
     let local_peer = stream.peer_addr().map(|a| a.ip().is_loopback()).unwrap_or(false);
     // the first byte of a TLS connection is a handshake record (0x16); anything else is plain HTTP
     let mut first = [0u8; 1];
@@ -365,13 +370,17 @@ fn serve_requests(conn: Conn, local_peer: bool, handler: fn(&Req, &mut Resp) -> 
 
 pub fn serve(listener: TcpListener, handler: fn(&Req, &mut Resp) -> ApiResult<()>) {
     for conn in listener.incoming() {
-        if let Ok(mut s) = conn {
-            if OPEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= MAX_CONNS {
-                OPEN.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                let _ = s.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                continue;
+        match conn {
+            Ok(mut s) => {
+                if OPEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= MAX_CONNS {
+                    OPEN.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = s.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    continue;
+                }
+                std::thread::spawn(move || handle_conn(s, handler));
             }
-            std::thread::spawn(move || handle_conn(s, handler));
+            // out of file descriptors or memory: retrying at once would spin a core at 100%
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
         }
     }
 }
@@ -418,6 +427,13 @@ mod tests {
         let a = start();
         assert!(ask(a, b"GET /boom HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").starts_with("HTTP/1.1 500"));
         assert!(ask(a, b"GET /fine HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").starts_with("HTTP/1.1 200"));
+    }
+
+    #[test]
+    fn a_multibyte_authorization_header_does_not_kill_the_connection() {
+        let a = start();
+        let r = ask(a, "GET /x HTTP/1.1\r\nHost: localhost\r\nAuthorization: Beare€x\r\nConnection: close\r\n\r\n".as_bytes());
+        assert!(r.starts_with("HTTP/1.1 200"), "{}", r);
     }
 
     #[test]

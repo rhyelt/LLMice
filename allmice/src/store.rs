@@ -241,6 +241,18 @@ fn read_u64<R: Read>(r: &mut R) -> std::io::Result<u64> {
     Ok(u64::from_le_bytes(b))
 }
 
+fn invalid(msg: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, msg.to_string())
+}
+
+/// Longest string a kept metadata value may have (the biggest real one is a chat template of some KB).
+const MAX_KEPT_STRING: u64 = 16 << 20;
+
+/// Skip `n` bytes. A size taken from the file is never trusted as an offset: one above i64::MAX would seek backwards.
+fn skip(r: &mut BufReader<File>, n: u64) -> std::io::Result<()> {
+    r.seek_relative(i64::try_from(n).map_err(|_| invalid("gguf length out of range"))?)
+}
+
 fn read_value(r: &mut BufReader<File>, t: u32, keep: bool) -> std::io::Result<Option<Value>> {
     if scalar_size(t).is_some() {
         return Ok(Some(read_scalar(r, t)?));
@@ -248,11 +260,14 @@ fn read_value(r: &mut BufReader<File>, t: u32, keep: bool) -> std::io::Result<Op
     if t == 8 {
         let n = read_u64(r)?;
         if keep {
+            if n > MAX_KEPT_STRING {
+                return Err(invalid("gguf string too long"));
+            }
             let mut buf = vec![0u8; n as usize];
             r.read_exact(&mut buf)?;
             return Ok(Some(Value::String(String::from_utf8_lossy(&buf).to_string())));
         }
-        r.seek_relative(n as i64)?;
+        skip(r, n)?;
         return Ok(None);
     }
     if t == 9 {
@@ -266,7 +281,7 @@ fn read_value(r: &mut BufReader<File>, t: u32, keep: bool) -> std::io::Result<Op
                 }
                 return Ok(Some(Value::Array(v)));
             }
-            r.seek_relative((sz as u64 * n) as i64)?;
+            skip(r, (sz as u64).checked_mul(n).ok_or_else(|| invalid("gguf array too large"))?)?;
             return Ok(None);
         }
         for _ in 0..n {
@@ -300,6 +315,9 @@ pub fn read_gguf_meta(path: &Path) -> Result<Map<String, Value>, String> {
         let nkv = read_u64(&mut r)?;
         for _ in 0..nkv {
             let kn = read_u64(&mut r)?;
+            if kn > (1 << 16) {
+                return Err(invalid("gguf key too long"));
+            }
             let mut kb = vec![0u8; kn as usize];
             r.read_exact(&mut kb)?;
             let k = String::from_utf8_lossy(&kb).to_string();
@@ -393,5 +411,53 @@ mod tests {
         }
         assert!(blob_path("../../x").ends_with("blobs/invalid-digest"));
         assert!(blob_path(&good).ends_with(format!("blobs/sha256-{}", "ab".repeat(32))));
+    }
+}
+
+#[cfg(test)]
+mod gguf_tests {
+    use super::*;
+
+    fn le32(v: u32) -> Vec<u8> { v.to_le_bytes().to_vec() }
+    fn le64(v: u64) -> Vec<u8> { v.to_le_bytes().to_vec() }
+    fn key(k: &str) -> Vec<u8> { [le64(k.len() as u64), k.as_bytes().to_vec()].concat() }
+
+    /// A GGUF header with one key/value pair whose payload is whatever the test builds.
+    fn crafted(name: &str, body: Vec<u8>) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("allmice-gguf-{}-{}.gguf", std::process::id(), name));
+        let mut b = b"GGUF".to_vec();
+        b.extend(le32(3));
+        b.extend(le64(0)); // tensors
+        b.extend(le64(1)); // one key
+        b.extend(body);
+        std::fs::write(&p, b).unwrap();
+        p
+    }
+
+    #[test]
+    fn hostile_headers_fail_cleanly_instead_of_crashing() {
+        // a string of 2^64-1 bytes in a key that is kept, an array whose byte size overflows, a negative-looking skip
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("hugestr", [key("general.name"), le32(8), le64(u64::MAX)].concat()),
+            ("hugestr2", [key("general.name"), le32(8), le64(1 << 40)].concat()),
+            ("skipstr", [key("tokenizer.chat_template"), le32(8), le64(u64::MAX - 5)].concat()),
+            ("hugearr", [key("tokenizer.ggml.tokens"), le32(9), le32(4), le64(u64::MAX)].concat()),
+            ("hugearr8", [key("tokenizer.ggml.scores"), le32(9), le32(10), le64(1 << 62)].concat()),
+            ("strarr", [key("tokenizer.ggml.merges"), le32(9), le32(8), le64(u64::MAX)].concat()),
+        ];
+        for (name, body) in cases {
+            let p = crafted(name, body);
+            let r = std::panic::catch_unwind(|| read_gguf_meta(&p));
+            let _ = std::fs::remove_file(&p);
+            assert!(matches!(r, Ok(Err(_))), "{}: must be an error, not a panic or success: {:?}", name, r.map(|x| x.map(|m| m.len())));
+        }
+    }
+
+    #[test]
+    fn a_normal_small_file_still_reads() {
+        let p = crafted("ok", [key("general.name"), le32(8), le64(3), b"abc".to_vec()].concat());
+        let m = read_gguf_meta(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(m.get("general.name").and_then(|v| v.as_str()), Some("abc"));
     }
 }

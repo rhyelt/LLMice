@@ -29,7 +29,7 @@ fn rd<const N: usize>(r: &mut impl Read) -> std::io::Result<[u8; N]> {
 
 fn rd_str(r: &mut impl Read) -> std::io::Result<String> {
     let n = u64::from_le_bytes(rd::<8>(r)?);
-    if n > (1 << 28) {
+    if n > (16 << 20) {
         return Err(bad("string too long"));
     }
     let mut b = vec![0u8; n as usize];
@@ -87,7 +87,8 @@ fn value(r: &mut BufReader<File>, t: u32, keep: usize) -> std::io::Result<(Value
             if (i as usize) < keep {
                 head.push(scalar(r, et)?);
             } else {
-                r.seek_relative((sz * (n - i)) as i64)?;
+                let rest = sz.checked_mul(n - i).and_then(|b| i64::try_from(b).ok()).ok_or_else(|| bad("array too large"))?;
+                r.seek_relative(rest)?;
                 break;
             }
         }
@@ -98,7 +99,7 @@ fn value(r: &mut BufReader<File>, t: u32, keep: usize) -> std::io::Result<(Value
             } else {
                 // nested arrays are not used by llama.cpp; strings have to be skipped one by one
                 let l = u64::from_le_bytes(rd(r)?);
-                r.seek_relative(l as i64)?;
+                r.seek_relative(i64::try_from(l).map_err(|_| bad("string too long"))?)?;
             }
         }
     }
@@ -268,4 +269,47 @@ pub fn main(args: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn le64(v: u64) -> Vec<u8> { v.to_le_bytes().to_vec() }
+
+    fn file(name: &str, body: Vec<u8>) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("allmice-dump-{}-{}.gguf", std::process::id(), name));
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(le64(0));
+        b.extend(le64(1));
+        b.extend(body);
+        std::fs::write(&p, b).unwrap();
+        p
+    }
+
+    #[test]
+    fn hostile_headers_are_errors() {
+        let key = [le64(1), b"k".to_vec()].concat();
+        let cases = vec![
+            ("str", [key.clone(), 8u32.to_le_bytes().to_vec(), le64(u64::MAX)].concat()),
+            ("arr", [key.clone(), 9u32.to_le_bytes().to_vec(), 4u32.to_le_bytes().to_vec(), le64(u64::MAX)].concat()),
+            ("arrstr", [key.clone(), 9u32.to_le_bytes().to_vec(), 8u32.to_le_bytes().to_vec(), le64(3), le64(u64::MAX)].concat()),
+        ];
+        for (n, body) in cases {
+            let p = file(n, body);
+            let r = std::panic::catch_unwind(|| read(&p, 8));
+            let _ = std::fs::remove_file(&p);
+            assert!(matches!(r, Ok(Err(_))), "{}", n);
+        }
+    }
+
+    #[test]
+    fn small_file_reads() {
+        let body = [le64(1), b"k".to_vec(), 8u32.to_le_bytes().to_vec(), le64(2), b"hi".to_vec()].concat();
+        let p = file("ok", body);
+        let g = read(&p, 8).unwrap();
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(g.meta[0].2, json!("hi"));
+    }
 }

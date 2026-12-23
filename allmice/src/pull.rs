@@ -25,6 +25,33 @@ fn fetch_bytes(ag: &ureq::Agent, url: &str, accept: &str) -> Result<Vec<u8>, Str
     }
 }
 
+/// Blobs being downloaded right now. Two pulls of the same layer (a double click, two terminals) would append to the
+/// same `-partial` file and corrupt it, so the second waits for the first and then finds the finished blob.
+static PULLING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+struct BlobLock(String);
+
+impl BlobLock {
+    fn take(digest: &str) -> BlobLock {
+        loop {
+            {
+                let mut g = PULLING.lock().unwrap_or_else(|e| e.into_inner());
+                if !g.iter().any(|d| d == digest) {
+                    g.push(digest.to_string());
+                    return BlobLock(digest.to_string());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+impl Drop for BlobLock {
+    fn drop(&mut self) {
+        PULLING.lock().unwrap_or_else(|e| e.into_inner()).retain(|d| d != &self.0);
+    }
+}
+
 pub fn pull_model(raw_name: &str, emit: &mut dyn FnMut(Value) -> bool) -> Result<(), String> {
     // emit returns false when the consumer is gone (client disconnected): stop pulling
     macro_rules! say {
@@ -65,6 +92,7 @@ pub fn pull_model(raw_name: &str, emit: &mut dyn FnMut(Value) -> bool) -> Result
         }
         let size = layer.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
         let dst = blob_path(&digest);
+        let _lock = BlobLock::take(&digest);
         let label = format!("pulling {}", &digest.split(':').nth(1).unwrap_or("")[..12.min(digest.split(':').nth(1).unwrap_or("").len())]);
         if std::fs::metadata(&dst).map(|m| m.is_file() && m.len() == size).unwrap_or(false) {
             say!(json!({"status": label, "digest": digest, "total": size, "completed": size}));
@@ -140,4 +168,27 @@ pub fn pull_model(raw_name: &str, emit: &mut dyn FnMut(Value) -> bool) -> Result
 
 fn models_dir_str() -> &'static str {
     crate::util::models_dir()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_pull_of_the_same_blob_waits_for_the_first() {
+        let d = format!("sha256:{}", "cd".repeat(32));
+        let first = BlobLock::take(&d);
+        let d2 = d.clone();
+        let t0 = std::time::Instant::now();
+        let h = std::thread::spawn(move || {
+            let _second = BlobLock::take(&d2);
+            t0.elapsed()
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        // another digest is not blocked
+        let _other = BlobLock::take(&format!("sha256:{}", "ef".repeat(32)));
+        drop(first);
+        let waited = h.join().unwrap();
+        assert!(waited >= Duration::from_millis(450), "second pull did not wait: {:?}", waited);
+    }
 }
