@@ -160,11 +160,11 @@ impl Engine {
 
     /// Resident memory of the engine process in bytes (0 if unavailable).
     pub fn rss(&self) -> u64 {
-        self.st.lock().unwrap().child.as_ref().map(sys::rss).unwrap_or(0)
+        self.st.lk().child.as_ref().map(sys::rss).unwrap_or(0)
     }
 
     pub fn alive(&self) -> bool {
-        match self.st.lock().unwrap().child.as_mut() {
+        match self.st.lk().child.as_mut() {
             Some(c) => matches!(c.try_wait(), Ok(None)),
             None => false,
         }
@@ -256,10 +256,10 @@ impl Engine {
         let log = File::create(&logpath).map_err(|e| e.to_string())?;
         let t0 = Instant::now();
         let (tx, rx) = channel();
-        spawner().lock().unwrap().send(SpawnReq { cmd, env: envs, log, reply: tx }).map_err(|e| e.to_string())?;
+        spawner().lk().send(SpawnReq { cmd, env: envs, log, reply: tx }).map_err(|e| e.to_string())?;
         let child = rx.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
         {
-            let mut st = self.st.lock().unwrap();
+            let mut st = self.st.lk();
             st.child = Some(child);
             st.threads = threads.parse().unwrap_or(0);
             st.threads_batch = batch.parse().unwrap_or(0);
@@ -269,7 +269,7 @@ impl Engine {
         let deadline = Instant::now() + Duration::from_secs(600);
         while Instant::now() < deadline {
             {
-                let mut st = self.st.lock().unwrap();
+                let mut st = self.st.lk();
                 if let Some(c) = st.child.as_mut() {
                     if let Ok(Some(status)) = c.try_wait() {
                         return Err(format!("engine exited with {} (see {})", status, logpath.display()));
@@ -278,7 +278,7 @@ impl Engine {
             }
             if let Ok(r) = ag.get(&self.url("/health")).call() {
                 if r.status() == 200 {
-                    self.st.lock().unwrap().load_ns = t0.elapsed().as_nanos() as i64;
+                    self.st.lk().load_ns = t0.elapsed().as_nanos() as i64;
                     return Ok(());
                 }
             }
@@ -289,7 +289,7 @@ impl Engine {
     }
 
     pub fn stop(&self) {
-        let child = self.st.lock().unwrap().child.take();
+        let child = self.st.lk().child.take();
         if let Some(mut c) = child {
             if matches!(c.try_wait(), Ok(None)) {
                 sys::terminate(&c);
@@ -341,14 +341,14 @@ impl Manager {
                 std::process::exit(0);
             }
             let (victims, empty) = {
-                let mut g = m.engines.lock().unwrap();
+                let mut g = m.engines.lk();
                 let dead: Vec<String> = g
                     .iter()
                     .filter(|(_, e)| {
                         if !e.alive() {
                             return true; // alive() takes the state lock itself, so it is called before this function takes it
                         }
-                        let st = e.st.lock().unwrap();
+                        let st = e.st.lk();
                         st.busy == 0 && st.expires <= now_secs()
                     })
                     .map(|(k, _)| k.clone())
@@ -377,7 +377,7 @@ impl Manager {
 
     fn touch(&self, e: &Engine, keep: &Value) {
         let ka = parse_duration(keep, self.default_keep);
-        let mut st = e.st.lock().unwrap();
+        let mut st = e.st.lk();
         st.keep_alive = ka;
         st.expires = if ka < 0.0 { f64::INFINITY } else { now_secs() + ka };
     }
@@ -399,17 +399,17 @@ impl Manager {
         let matches = |e: &Arc<Engine>| e.alive() && e.ctx == want_ctx && (mmproj.is_none() || e.mmproj.is_some()) && e.embedding == embedding;
         let hit = |this: &Manager, g: &Map| -> Option<Arc<Engine>> {
             let e = g.get(&key).filter(|e| matches(e))?.clone();
-            e.st.lock().unwrap().busy += 1;
+            e.st.lk().busy += 1;
             this.touch(&e, keep);
             Some(e)
         };
-        if let Some(e) = hit(self, &self.engines.lock().unwrap()) {
+        if let Some(e) = hit(self, &self.engines.lk()) {
             return Ok(e);
         }
-        let _gate = self.load_gate.lock().unwrap();
+        let _gate = self.load_gate.lk();
         let mut victims: Vec<Arc<Engine>> = Vec::new();
         {
-            let mut g = self.engines.lock().unwrap();
+            let mut g = self.engines.lk();
             if let Some(e) = hit(self, &g) {
                 return Ok(e); // another request loaded it while this one waited for the gate
             }
@@ -419,10 +419,10 @@ impl Manager {
             while g.len() >= max_loaded() {
                 let victim = g
                     .iter()
-                    .filter(|(_, x)| x.st.lock().unwrap().busy == 0)
+                    .filter(|(_, x)| x.st.lk().busy == 0)
                     .min_by(|a, b| {
-                        let ea = a.1.st.lock().unwrap().expires;
-                        let eb = b.1.st.lock().unwrap().expires;
+                        let ea = a.1.st.lk().expires;
+                        let eb = b.1.st.lk().expires;
                         ea.partial_cmp(&eb).unwrap_or(std::cmp::Ordering::Equal)
                     })
                     .map(|(k, _)| k.clone());
@@ -437,23 +437,23 @@ impl Manager {
         }
         let e = Arc::new(Engine::new(&key, path, mmproj, want_ctx, embedding, lora));
         e.start().map_err(|err| ApiError::new(500, err))?;
-        e.st.lock().unwrap().busy += 1;
-        self.engines.lock().unwrap().insert(key, e.clone());
+        e.st.lk().busy += 1;
+        self.engines.lk().insert(key, e.clone());
         self.touch(&e, keep);
         Ok(e)
     }
 
     pub fn release(&self, e: &Arc<Engine>, keep: &Value) {
         let expired_idle = {
-            let mut g = self.engines.lock().unwrap();
+            let mut g = self.engines.lk();
             {
-                let mut st = e.st.lock().unwrap();
+                let mut st = e.st.lk();
                 st.busy = (st.busy - 1).max(0);
             }
             if !keep.is_null() {
                 self.touch(e, keep);
             } else {
-                let ka = e.st.lock().unwrap().keep_alive;
+                let ka = e.st.lk().keep_alive;
                 if ka == self.default_keep {
                     self.touch(e, &Value::Null);
                 } else {
@@ -461,7 +461,7 @@ impl Manager {
                 }
             }
             let (expired, idle) = {
-                let st = e.st.lock().unwrap();
+                let st = e.st.lk();
                 (st.expires <= now_secs(), st.busy == 0)
             };
             if expired && idle && g.get(&e.name).map(|x| Arc::ptr_eq(x, e)).unwrap_or(false) {
@@ -477,7 +477,7 @@ impl Manager {
 
     pub fn unload(&self, raw: &str) {
         if let Ok(n) = ModelName::parse(raw) {
-            let v = self.engines.lock().unwrap().remove(&n.short());
+            let v = self.engines.lk().remove(&n.short());
             if let Some(v) = v {
                 v.stop();
             }
@@ -492,7 +492,7 @@ impl Manager {
             Err(_) => return false,
         };
         let port = {
-            let g = self.engines.lock().unwrap();
+            let g = self.engines.lk();
             g.get(&key).filter(|e| e.alive()).map(|e| e.port)
         };
         match port {
@@ -503,7 +503,7 @@ impl Manager {
 
     pub fn stop_all(&self) {
         let all: Vec<Arc<Engine>> = {
-            let mut g = self.engines.lock().unwrap();
+            let mut g = self.engines.lk();
             g.drain().map(|(_, e)| e).collect()
         };
         for e in all {
@@ -512,7 +512,7 @@ impl Manager {
     }
 
     pub fn ps(&self) -> Vec<Arc<Engine>> {
-        let g = self.engines.lock().unwrap();
+        let g = self.engines.lk();
         g.values().filter(|e| e.alive()).cloned().collect()
     }
 }

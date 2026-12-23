@@ -360,7 +360,7 @@ fn api_ps(resp: &mut Resp) -> ApiResult<()> {
     let mut out = Vec::new();
     for e in mgr().ps() {
         let (expires, load_ns, threads, tb, idle_drop) = {
-            let st = e.st.lock().unwrap();
+            let st = e.st.lk();
             (st.expires, st.load_ns, st.threads, st.threads_batch, st.idle_drop)
         };
         let exp = if expires.is_infinite() { "0001-01-01T00:00:00Z".to_string() } else { iso_from_unix(expires) };
@@ -472,7 +472,7 @@ impl Drop for Lease {
 
 /// Load time, reported once: on the first response after the engine started. Later requests report 0, as Ollama does.
 fn load_ns(e: &Engine) -> i64 {
-    let mut st = e.st.lock().unwrap();
+    let mut st = e.st.lk();
     if st.load_reported {
         return 0;
     }

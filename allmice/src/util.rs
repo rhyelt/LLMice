@@ -1,6 +1,6 @@
 //! Environment, time and small shared helpers.
 use serde_json::Value;
-use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const VERSION: &str = "0.2.0";
@@ -274,5 +274,36 @@ impl Drop for ActiveGuard {
     fn drop(&mut self) {
         LAST_ACTIVITY.store(now_secs() as u64, std::sync::atomic::Ordering::SeqCst);
         ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A panic while a lock is held (the handlers run under `catch_unwind`) poisons the mutex, and `lock().unwrap()` would then
+/// panic in every later request, leaving the daemon alive but unusable. The data behind these locks stays consistent
+/// between statements, so a poisoned lock is simply taken over.
+pub trait Lk<T> {
+    fn lk(&self) -> MutexGuard<'_, T>;
+}
+
+impl<T> Lk<T> for Mutex<T> {
+    fn lk(&self) -> MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod lk_tests {
+    use super::*;
+
+    #[test]
+    fn poisoned_lock_is_taken_over() {
+        let m = std::sync::Arc::new(Mutex::new(5));
+        let m2 = m.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = m2.lock().unwrap();
+            panic!("poison it");
+        })
+        .join();
+        assert!(m.lock().is_err());
+        assert_eq!(*m.lk(), 5);
     }
 }

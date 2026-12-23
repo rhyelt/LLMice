@@ -83,7 +83,6 @@ struct llama_stream::impl {
     int64_t  expert_budget = 0;   // bytes of experts kept resident, 0 = unlimited
     int64_t  expert_bytes  = 0;   // bytes of experts requested and not released yet
     std::deque<job> resident_experts; // FIFO of requested expert ranges, released oldest first
-    std::deque<size_t> resident_sizes;
 
     int cur_layer     = -1;
     int cur_exp_layer = -1;
@@ -188,6 +187,9 @@ struct llama_stream::impl {
         if (cur_layer >= 0 && layers[cur_layer].streamed && layers[cur_layer].queued) {
             release_layer(layers[cur_layer]);
         }
+        if (il < cur_layer) {
+            cur_exp_layer = -1; // a new pass
+        }
         cur_layer = il;
         read_ahead(il);
     }
@@ -199,6 +201,7 @@ struct llama_stream::impl {
             return;
         }
         cur_exp_layer = il;
+        const size_t n_old = resident_experts.size(); // requests of earlier layers: the only ones that may be released
         const layer_info & L = layers[il];
         for (const auto & e : L.experts) {
             std::vector<char> used((size_t) e.n_expert, 0);
@@ -225,7 +228,7 @@ struct llama_stream::impl {
             }
         }
         // release the oldest requests beyond the budget, never the ones just made
-        while (expert_budget > 0 && expert_bytes > expert_budget && resident_experts.size() > 1) {
+        for (size_t k = 0; k < n_old && expert_bytes > expert_budget; ++k) {
             const job j = resident_experts.front();
             resident_experts.pop_front();
             expert_bytes -= (int64_t) (j.end - j.beg);
@@ -258,11 +261,11 @@ struct llama_stream::impl {
 using set_hook_fn = void (*)(ggml_cpu_node_hook_t, void *);
 
 static set_hook_fn find_set_hook() {
-    ggml_backend_reg_t reg = ggml_backend_reg_by_name("CPU");
-    if (reg == nullptr) {
-        return nullptr;
-    }
-    return (set_hook_fn) ggml_backend_reg_get_proc_address(reg, "ggml_cpu_set_node_hook");
+    static const set_hook_fn fn = [] {
+        ggml_backend_reg_t reg = ggml_backend_reg_by_name("CPU");
+        return reg == nullptr ? nullptr : (set_hook_fn) ggml_backend_reg_get_proc_address(reg, "ggml_cpu_set_node_hook");
+    }();
+    return fn;
 }
 
 llama_stream::llama_stream() : pimpl(new impl()) {}

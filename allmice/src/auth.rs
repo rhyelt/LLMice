@@ -71,7 +71,7 @@ fn hash_of(token: &str) -> [u8; 32] {
 /// The accepted key hashes, reloaded when the key file changes so `allmice key new` needs no restart.
 fn hashes() -> Vec<[u8; 32]> {
     let mtime = std::fs::metadata(keys_path()).and_then(|m| m.modified()).ok();
-    let mut c = CACHE.lock().unwrap();
+    let mut c = CACHE.lk();
     if c.mtime != mtime || (mtime.is_none() && !c.hashes.is_empty()) {
         c.hashes = load_entries()
             .iter()
