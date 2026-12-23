@@ -40,7 +40,11 @@ impl ModelName {
             rest = a.to_string();
             tag = b.to_string();
         }
-        if rest.is_empty() {
+        // every part becomes a directory or file name under the models directory, so none may escape it
+        let ok_part = |p: &str, extra: &[char]| {
+            !p.is_empty() && p.len() <= 255 && !p.chars().all(|c| c == '.') && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+') || extra.contains(&c))
+        };
+        if !ok_part(&host, &[':']) || !ok_part(&ns, &[]) || !ok_part(&rest, &[]) || !ok_part(&tag, &[]) {
             return Err(format!("invalid model name: {:?}", raw));
         }
         Ok(ModelName { host, ns, name: rest, tag })
@@ -59,8 +63,15 @@ impl ModelName {
     }
 }
 
+/// `sha256:` followed by 64 lowercase hex digits: the only digest form that may name a file.
+pub fn valid_digest(d: &str) -> bool {
+    d.strip_prefix("sha256:").map(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).unwrap_or(false)
+}
+
 pub fn blob_path(digest: &str) -> PathBuf {
-    Path::new(models_dir()).join("blobs").join(digest.replace(':', "-"))
+    // a digest from a registry or a manifest is data, not a path: anything else maps to a name that never exists
+    let name = if valid_digest(digest) { digest.replace(':', "-") } else { "invalid-digest".to_string() };
+    Path::new(models_dir()).join("blobs").join(name)
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
@@ -343,5 +354,44 @@ pub fn ftype_name(n: i64) -> &'static str {
         18 => "Q6_K",
         32 => "BF16",
         _ => "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn real_model_names_parse() {
+        for n in [
+            "gemma4:e4b", "qwen3.5:4b", "smollm2:135M", "llama3", "user/model", "user/model:Q4_K_M", "hf.co/user/model:Q4_K_M",
+            "registry.ollama.ai/library/llama3:8b", "localhost:5000/ns/m:t", "host.io:8080/a/b-c_d.e:v1+x",
+        ] {
+            assert!(ModelName::parse(n).is_ok(), "{} should parse", n);
+        }
+        let m = ModelName::parse("hf.co/user/model:Q4_K_M").unwrap();
+        assert_eq!((m.host.as_str(), m.ns.as_str(), m.name.as_str(), m.tag.as_str()), ("hf.co", "user", "model", "Q4_K_M"));
+    }
+
+    #[test]
+    fn names_cannot_leave_the_models_directory() {
+        for n in [
+            "", "..", "a/b/../../../../tmp/zz", "x:../../../../tmp/zz", "../../etc/passwd", "h.io/../../ns/n:t", "a/b/c%00:t", "a\\b:t",
+            "a b", "model:", "/abs/path", "a/b/c/d/e", "x:..", "host/./n:t",
+        ] {
+            let r = ModelName::parse(n);
+            assert!(r.is_err(), "{:?} must be rejected, got {:?}", n, r);
+        }
+    }
+
+    #[test]
+    fn only_full_sha256_digests_name_files() {
+        let good = format!("sha256:{}", "ab".repeat(32));
+        assert!(valid_digest(&good));
+        for d in ["", "sha256:", "sha256:abc", "../../x", "sha256:../../../../../../../../../../../../../../../../../../../../x", &good.to_uppercase(), &format!("{}/", good)] {
+            assert!(!valid_digest(d), "{:?}", d);
+        }
+        assert!(blob_path("../../x").ends_with("blobs/invalid-digest"));
+        assert!(blob_path(&good).ends_with(format!("blobs/sha256-{}", "ab".repeat(32))));
     }
 }

@@ -23,9 +23,14 @@ fn reason(code: u16) -> &'static str {
         200 => "OK",
         400 => "Bad Request",
         404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         501 => "Not Implemented",
         502 => "Bad Gateway",
+        503 => "Service Unavailable",
         _ => "Status",
     }
 }
@@ -93,11 +98,29 @@ impl Resp {
     }
 }
 
+/// Largest request body accepted (ALLMICE_MAX_BODY, in MiB). Chat requests with images are the big ones.
+fn max_body() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| env_first(&["ALLMICE_MAX_BODY"]).and_then(|v| v.parse::<usize>().ok()).unwrap_or(512).saturating_mul(1 << 20))
+}
+
+const MAX_LINE: u64 = 16 * 1024;
+const MAX_HEADERS: usize = 100;
+
+/// One line of at most MAX_LINE bytes; None on end of input, an over-long line or an error.
+fn read_line_capped(rd: &mut BufReader<TcpStream>, line: &mut String) -> Option<usize> {
+    let n = rd.by_ref().take(MAX_LINE).read_line(line).ok()?;
+    if n as u64 == MAX_LINE && !line.ends_with('\n') {
+        return None;
+    }
+    Some(n)
+}
+
 fn read_request(rd: &mut BufReader<TcpStream>, out: &mut TcpStream) -> Option<(Req, bool)> {
     let mut line = String::new();
     loop {
         line.clear();
-        if rd.read_line(&mut line).ok()? == 0 {
+        if read_line_capped(rd, &mut line)? == 0 {
             return None;
         }
         if !line.trim().is_empty() {
@@ -112,9 +135,14 @@ fn read_request(rd: &mut BufReader<TcpStream>, out: &mut TcpStream) -> Option<(R
     let mut close = version == "HTTP/1.0";
     let mut chunked = false;
     let mut expect = false;
+    let mut n_headers = 0;
     loop {
         line.clear();
-        if rd.read_line(&mut line).ok()? == 0 {
+        if read_line_capped(rd, &mut line)? == 0 {
+            return None;
+        }
+        n_headers += 1;
+        if n_headers > MAX_HEADERS {
             return None;
         }
         let l = line.trim_end();
@@ -143,26 +171,38 @@ fn read_request(rd: &mut BufReader<TcpStream>, out: &mut TcpStream) -> Option<(R
     if chunked {
         loop {
             line.clear();
-            rd.read_line(&mut line).ok()?;
+            read_line_capped(rd, &mut line)?;
             let n = usize::from_str_radix(line.trim().split(';').next().unwrap_or("0"), 16).unwrap_or(0);
             if n == 0 {
                 loop {
                     line.clear();
-                    if rd.read_line(&mut line).ok()? == 0 || line.trim().is_empty() {
+                    if read_line_capped(rd, &mut line)? == 0 || line.trim().is_empty() {
                         break;
                     }
                 }
                 break;
             }
-            let mut buf = vec![0u8; n];
-            rd.read_exact(&mut buf).ok()?;
-            body.extend_from_slice(&buf);
+            if n > max_body() || body.len() + n > max_body() {
+                return None;
+            }
+            // read what arrives instead of allocating the size the client claims
+            let before = body.len();
+            rd.by_ref().take(n as u64).read_to_end(&mut body).ok()?;
+            if body.len() - before != n {
+                return None;
+            }
             let mut crlf = [0u8; 2];
             rd.read_exact(&mut crlf).ok()?;
         }
     } else if content_length > 0 {
-        body = vec![0u8; content_length];
-        rd.read_exact(&mut body).ok()?;
+        if content_length > max_body() {
+            let _ = out.write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return None;
+        }
+        rd.by_ref().take(content_length as u64).read_to_end(&mut body).ok()?;
+        if body.len() != content_length {
+            return None;
+        }
     }
     let path = target.split('?').next().unwrap_or("/");
     let path = path.trim_end_matches('/');
@@ -170,8 +210,23 @@ fn read_request(rd: &mut BufReader<TcpStream>, out: &mut TcpStream) -> Option<(R
     Some((Req { method, path: path.to_string(), body }, close))
 }
 
+/// Open connections, one thread each. A flood of idle sockets must not exhaust threads or memory.
+static OPEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const MAX_CONNS: usize = 256;
+
+struct ConnGuard;
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        OPEN.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 fn handle_conn(stream: TcpStream, handler: fn(&Req, &mut Resp) -> ApiResult<()>) {
+    let _guard = ConnGuard;
     let _ = stream.set_nodelay(true);
+    // a client that stops sending (keep-alive left open, half a request) must not hold its thread forever;
+    // writes are not limited, a model can think for minutes between chunks
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(300)));
     let mut out = match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
@@ -205,7 +260,12 @@ fn handle_conn(stream: TcpStream, handler: fn(&Req, &mut Resp) -> ApiResult<()>)
 
 pub fn serve(listener: TcpListener, handler: fn(&Req, &mut Resp) -> ApiResult<()>) {
     for conn in listener.incoming() {
-        if let Ok(s) = conn {
+        if let Ok(mut s) = conn {
+            if OPEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= MAX_CONNS {
+                OPEN.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = s.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                continue;
+            }
             std::thread::spawn(move || handle_conn(s, handler));
         }
     }

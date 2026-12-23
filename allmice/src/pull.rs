@@ -14,7 +14,8 @@ fn fetch_bytes(ag: &ureq::Agent, url: &str, accept: &str) -> Result<Vec<u8>, Str
     match ag.get(url).set("Accept", accept).call() {
         Ok(r) => {
             let mut b = Vec::new();
-            r.into_reader().read_to_end(&mut b).map_err(|e| format!("pull model manifest: {}", e))?;
+            // a manifest is a few KB; a registry that sends more is broken or hostile
+            r.into_reader().take(16 << 20).read_to_end(&mut b).map_err(|e| format!("pull model manifest: {}", e))?;
             Ok(b)
         }
         Err(ureq::Error::Status(404, _)) => Err("pull model manifest: file does not exist".into()),
@@ -58,6 +59,9 @@ pub fn pull_model(raw_name: &str, emit: &mut dyn FnMut(Value) -> bool) -> Result
     std::fs::create_dir_all(&blobs).map_err(|e| e.to_string())?;
     for layer in todo {
         let digest = layer.get("digest").and_then(|d| d.as_str()).ok_or("layer has no digest")?.to_string();
+        if !valid_digest(&digest) {
+            return Err(format!("registry sent an invalid layer digest: {:?}", digest));
+        }
         let size = layer.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
         let dst = blob_path(&digest);
         let label = format!("pulling {}", &digest.split(':').nth(1).unwrap_or("")[..12.min(digest.split(':').nth(1).unwrap_or("").len())]);
