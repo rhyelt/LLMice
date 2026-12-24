@@ -62,7 +62,9 @@ pub fn pull_model(raw_name: &str, emit: &mut dyn FnMut(Value) -> bool) -> Result
         };
     }
     let name = ModelName::parse(raw_name)?;
-    let base = format!("https://{}/v2/{}/{}", name.host, name.ns, name.name);
+    // plain http only for a registry on this machine (tests, a local mirror)
+    let local = name.host.starts_with("127.0.0.1") || name.host.starts_with("localhost") || name.host.starts_with("[::1]");
+    let base = format!("{}://{}/v2/{}/{}", if local { "http" } else { "https" }, name.host, name.ns, name.name);
     say!(json!({"status": "pulling manifest"}));
     let accept = "application/vnd.docker.distribution.manifest.v2+json";
     let ag = agent();
@@ -99,7 +101,7 @@ pub fn pull_model(raw_name: &str, emit: &mut dyn FnMut(Value) -> bool) -> Result
             continue;
         }
         let part = std::path::PathBuf::from(format!("{}-partial", dst.display()));
-        let mut have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        let have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
         let mut hasher = Sha256::new();
         if have > 0 {
             let mut f = File::open(&part).map_err(|e| e.to_string())?;
@@ -112,42 +114,64 @@ pub fn pull_model(raw_name: &str, emit: &mut dyn FnMut(Value) -> bool) -> Result
                 hasher.update(&buf[..n]);
             }
         }
-        let mut req = ag.get(&format!("{}/blobs/{}", base, digest));
-        if have > 0 {
-            req = req.set("Range", &format!("bytes={}-", have));
-        }
-        let resp = match req.call() {
-            Ok(r) => r,
-            Err(ureq::Error::Status(416, _)) => {
-                let _ = std::fs::remove_file(&part);
-                return Err("bad partial file, retry".into());
-            }
-            Err(ureq::Error::Status(c, _)) => return Err(format!("pull blob: HTTP {}", c)),
-            Err(e) => return Err(format!("pull blob: {}", e)),
-        };
-        if have > 0 && resp.status() != 206 {
-            have = 0;
-            hasher = Sha256::new();
-        }
+        // A slow link drops connections: keep what was written and ask for the rest with a Range request, instead of
+        // failing the whole pull (or, on a clean early close, throwing the partial file away at the digest check).
         let mut done = have;
         let mut last = Instant::now() - Duration::from_secs(10);
-        let mut out = if have > 0 { OpenOptions::new().append(true).open(&part) } else { File::create(&part) }.map_err(|e| e.to_string())?;
-        let mut rd = resp.into_reader();
-        let mut buf = vec![0u8; 1 << 20];
+        let mut attempts = 0u32;
         loop {
-            let n = rd.read(&mut buf).map_err(|e| format!("pull blob: {}", e))?;
-            if n == 0 {
+            if size > 0 && done >= size {
                 break;
             }
-            out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
-            hasher.update(&buf[..n]);
-            done += n as u64;
-            if last.elapsed() > Duration::from_millis(250) {
-                say!(json!({"status": label, "digest": digest, "total": size, "completed": done}));
-                last = Instant::now();
+            let mut req = ag.get(&format!("{}/blobs/{}", base, digest));
+            if done > 0 {
+                req = req.set("Range", &format!("bytes={}-", done));
             }
+            let outcome: Result<(), String> = (|| {
+                let resp = match req.call() {
+                    Ok(r) => r,
+                    Err(ureq::Error::Status(416, _)) => {
+                        let _ = std::fs::remove_file(&part);
+                        return Err("bad partial file, retry".into());
+                    }
+                    Err(ureq::Error::Status(c, _)) => return Err(format!("pull blob: HTTP {}", c)),
+                    Err(e) => return Err(format!("pull blob: {}", e)),
+                };
+                if done > 0 && resp.status() != 206 {
+                    // the server ignored the range: start the file over
+                    done = 0;
+                    hasher = Sha256::new();
+                }
+                let mut out = if done > 0 { OpenOptions::new().append(true).open(&part) } else { File::create(&part) }.map_err(|e| e.to_string())?;
+                let mut rd = resp.into_reader();
+                let mut buf = vec![0u8; 1 << 20];
+                loop {
+                    let n = rd.read(&mut buf).map_err(|e| format!("pull blob: {}", e))?;
+                    if n == 0 {
+                        return Ok(());
+                    }
+                    out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                    hasher.update(&buf[..n]);
+                    done += n as u64;
+                    attempts = 0; // progress resets the retry budget
+                    if last.elapsed() > Duration::from_millis(250) {
+                        say!(json!({"status": label, "digest": digest, "total": size, "completed": done}));
+                        last = Instant::now();
+                    }
+                }
+            })();
+            match outcome {
+                Ok(()) if size == 0 || done >= size => break,
+                Ok(()) => {} // closed early: ask for the rest
+                Err(e) if e.starts_with("pull blob: HTTP 4") || e == "bad partial file, retry" => return Err(e),
+                Err(_) => {}
+            }
+            attempts += 1;
+            if attempts > 8 {
+                return Err("pull blob: the connection kept closing before the download finished".into());
+            }
+            std::thread::sleep(Duration::from_secs((1u64 << attempts.min(4)).min(10)));
         }
-        drop(out);
         say!(json!({"status": label, "digest": digest, "total": size, "completed": done}));
         say!(json!({"status": "verifying sha256 digest"}));
         if format!("sha256:{}", hex(&hasher.finalize())) != digest {

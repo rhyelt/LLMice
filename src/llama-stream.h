@@ -8,9 +8,9 @@
 // reads the rest ahead of the compute through a small window, and gives each streamed layer back as soon as it is
 // done, so the resident size stays under the limit and each token reads only the streamed share from disk.
 //
-// For MoE layers it works on experts: the router output is known before the expert matmuls, so only the selected
-// experts of the layer are read (all three projections at once, to overlap the I/O) and the oldest ones are released
-// when the expert budget is full.
+// For MoE layers it works on experts: the router output is known before the expert matmuls, so the selected experts
+// of the layer are requested (all three projections at once, to overlap the I/O). Which ones stay resident is left to
+// the kernel's LRU: releasing them by age was measured 2.9x slower.
 //
 // Everything runs from a hook that ggml-cpu calls before each node (installed only while a graph computes) and a
 // single background thread that issues the madvise calls. The weights stay plain mmap pages: nothing is copied.

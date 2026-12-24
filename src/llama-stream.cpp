@@ -400,7 +400,7 @@ std::unique_ptr<llama_stream> llama_stream::create(const llama_model & model, in
     size_t pinned = 0, n_stream = 0;
     if (moe && (int64_t) dense_total < room) {
         // the attention and shared weights stay resident, the experts take the rest
-        I.expert_budget = room - (int64_t) dense_total;
+        I.expert_budget = getenv("LLMICE_STREAM_EXPERT_EVICT") ? room - (int64_t) dense_total : 0;
         pinned = dense_total;
     } else {
         // keep a prefix of the layers resident and stream the others through a window
@@ -414,13 +414,13 @@ std::unique_ptr<llama_stream> llama_stream::create(const llama_model & model, in
             }
         }
         if (moe) {
-            I.expert_budget = std::max<int64_t>(room / 4, 64 << 20); // experts get a floor while the dense part streams
+            I.expert_budget = getenv("LLMICE_STREAM_EXPERT_EVICT") ? std::max<int64_t>(room / 4, 64 << 20) : 0;
         }
     }
 
     LLAMA_LOG_INFO("%s: weights %.0f MiB, limit %.0f MiB: %zu of %d layers streamed (window %zu), %.0f MiB kept resident%s\n",
             __func__, total / 1048576.0, max_resident / 1048576.0, n_stream, n_layer, I.ahead, (pinned + other) / 1048576.0,
-            I.expert_budget > 0 ? ", MoE experts read on demand" : "");
+            moe ? ", MoE experts read on demand" : "");
 
     const char * nt = getenv("LLMICE_STREAM_THREADS");
     const int n_workers = std::max(1, std::min(8, nt ? atoi(nt) : 2));
