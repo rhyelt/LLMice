@@ -1892,6 +1892,9 @@ void ggml_vec_dot_q2_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
     __m256 acc = _mm256_setzero_ps();
 
     for (int i = 0; i < nb; ++i) {
+        // llmice: the weight stream crosses 4 KiB pages, where the hardware prefetcher stops; ask a few blocks ahead
+        _mm_prefetch((const char *) (x + i + 8) + 0, _MM_HINT_T0);
+        _mm_prefetch((const char *) (x + i + 8) + 64, _MM_HINT_T0);
 
         const float d = y[i].d * GGML_CPU_FP16_TO_FP32(x[i].d);
         const float dmin = -y[i].d * GGML_CPU_FP16_TO_FP32(x[i].dmin);
@@ -2091,6 +2094,9 @@ void ggml_vec_dot_q3_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
     uint32_t aux[3];
 
     for (int i = 0; i < nb; ++i) {
+        // llmice: the weight stream crosses 4 KiB pages, where the hardware prefetcher stops; ask a few blocks ahead
+        _mm_prefetch((const char *) (x + i + 8) + 0, _MM_HINT_T0);
+        _mm_prefetch((const char *) (x + i + 8) + 64, _MM_HINT_T0);
 
         const float d = y[i].d * GGML_CPU_FP16_TO_FP32(x[i].d);
 
@@ -2370,6 +2376,12 @@ void ggml_vec_dot_q4_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
         const float d = y[i].d * GGML_CPU_FP16_TO_FP32(x[i].d);
         const float dmin = -y[i].d * GGML_CPU_FP16_TO_FP32(x[i].dmin);
 
+        // llmice: the weight rows stream from memory; the hardware prefetcher stops at every 4 KiB page, so ask for the
+        // blocks a few iterations ahead (three cache lines per 144-byte block; a prefetch past the end is harmless)
+        _mm_prefetch((const char *) (x + i + 8), _MM_HINT_T0);
+        _mm_prefetch((const char *) (x + i + 8) + 64, _MM_HINT_T0);
+        _mm_prefetch((const char *) (x + i + 8) + 128, _MM_HINT_T0);
+
         // llmice: vector scale/min unpack (same result as the scalar kmask code, no store-to-load round trip).
         // Reads 16 bytes from scales[12]; the last 4 are qs[0..3] of the same block, so it stays in bounds.
         const __m128i raw  = _mm_loadu_si128((const __m128i *) x[i].scales);
@@ -2549,6 +2561,10 @@ void ggml_vec_dot_q5_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
     float summs = 0.f;
 
     for (int i = 0; i < nb; ++i) {
+        // llmice: the weight stream crosses 4 KiB pages, where the hardware prefetcher stops; ask a few blocks ahead
+        _mm_prefetch((const char *) (x + i + 8) + 0, _MM_HINT_T0);
+        _mm_prefetch((const char *) (x + i + 8) + 64, _MM_HINT_T0);
+        _mm_prefetch((const char *) (x + i + 8) + 128, _MM_HINT_T0);
         const uint8_t * GGML_RESTRICT q5 = x[i].qs;
         const int8_t  * GGML_RESTRICT q8 = y[i].qs;
 
@@ -2750,6 +2766,11 @@ void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
     __m256 acc = _mm256_setzero_ps();
 
     for (int i = 0; i < nb; ++i) {
+        // llmice: the weight stream crosses 4 KiB pages, where the hardware prefetcher stops; ask a few blocks ahead
+        _mm_prefetch((const char *) (x + i + 8) + 0, _MM_HINT_T0);
+        _mm_prefetch((const char *) (x + i + 8) + 64, _MM_HINT_T0);
+        _mm_prefetch((const char *) (x + i + 8) + 128, _MM_HINT_T0);
+        _mm_prefetch((const char *) (x + i + 8) + 192, _MM_HINT_T0);
 
         const float d = y[i].d * GGML_CPU_FP16_TO_FP32(x[i].d);
 
@@ -4337,6 +4358,10 @@ void ggml_vec_dot_iq4_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
 
     __m256 accum = _mm256_setzero_ps();
     for (int ibl = 0; ibl < nb; ++ibl) {
+        // llmice: the weight stream crosses 4 KiB pages, where the hardware prefetcher stops; ask a few blocks ahead
+        _mm_prefetch((const char *) (x + ibl + 8) + 0, _MM_HINT_T0);
+        _mm_prefetch((const char *) (x + ibl + 8) + 64, _MM_HINT_T0);
+        _mm_prefetch((const char *) (x + ibl + 8) + 128, _MM_HINT_T0);
         const uint8_t * qs = x[ibl].qs;
         const int8_t  * q8 = y[ibl].qs;
 
