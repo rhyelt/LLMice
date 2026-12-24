@@ -1724,7 +1724,22 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--max-resident"}, "MiB|auto",
         "llmice: for models larger than RAM, keep at most about this much of the weights resident: part of the layers stay in RAM, the rest are read ahead and released after use; MoE models read only the selected experts. 'auto' uses the available RAM (or the cgroup limit) and does nothing when the model fits (0 = off, default: 0)",
         [](common_params & params, const std::string & value) {
-            params.max_resident_mib = value == "auto" ? -1 : std::stoll(value);
+            if (value == "auto") {
+                params.max_resident_mib = -1;
+                return;
+            }
+            // the whole string must be a number of MiB: "1e3" must not silently become 1
+            size_t used = 0;
+            long long mib = -1;
+            try {
+                mib = std::stoll(value, &used);
+            } catch (const std::exception &) {
+                used = 0;
+            }
+            if (used == 0 || used != value.size() || mib < 0 || mib > (1LL << 40)) {
+                throw std::invalid_argument("invalid value: expected a number of MiB (0 = off) or 'auto'");
+            }
+            params.max_resident_mib = mib;
         }
     ).set_env("LLAMA_ARG_MAX_RESIDENT").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_BENCH}));
     add_opt(common_arg(
